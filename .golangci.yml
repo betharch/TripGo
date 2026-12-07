@@ -58,7 +58,7 @@ linters:
             - pkg: go.opentelemetry.io/otel
               desc: домен не знает про телеметрию
             - pkg: github.com/betharch/TripGo/internal/generated
-              desc: домен не знает про сгенерированный HTTP-контракт
+              desc: домен не знает про сгенерированные контракты, ни HTTP, ни gRPC
             - pkg: github.com/betharch/TripGo/internal/usecase
               desc: домен не знает про сценарии
             - pkg: github.com/betharch/TripGo/internal/repository
@@ -67,6 +67,14 @@ linters:
               desc: домен не знает про инфраструктуру
             - pkg: github.com/betharch/TripGo/internal/http
               desc: домен не знает про транспорт
+            - pkg: github.com/betharch/TripGo/internal/grpc
+              desc: домен не знает про транспорт
+            - pkg: github.com/twmb/franz-go
+              desc: домен не знает про брокер
+            - pkg: github.com/betharch/TripGo/internal/producer
+              desc: домен не знает про публикацию событий
+            - pkg: github.com/betharch/TripGo/internal/consumer
+              desc: домен не знает про чтение команд
             - pkg: github.com/betharch/TripGo/internal/worker
               desc: домен не знает про фоновые компоненты
             - pkg: github.com/betharch/TripGo/internal/gateway
@@ -85,6 +93,8 @@ linters:
               desc: model — данные без SQL
             - pkg: go.opentelemetry.io/otel
               desc: model — данные без телеметрии
+            - pkg: github.com/twmb/franz-go
+              desc: model — данные без брокера
             - pkg: github.com/betharch/TripGo/internal/
               desc: model ни от кого внутри сервиса не зависит, от неё зависят все слои
         usecase:
@@ -100,13 +110,21 @@ linters:
             - pkg: github.com/Masterminds/squirrel
               desc: usecase не строит SQL
             - pkg: github.com/betharch/TripGo/internal/generated
-              desc: usecase не знает про сгенерированный HTTP-контракт
+              desc: usecase не знает про сгенерированные контракты, ни HTTP, ни gRPC
             - pkg: github.com/betharch/TripGo/internal/repository
               desc: usecase знает только свои интерфейсы, а не реализацию хранилища
             - pkg: github.com/betharch/TripGo/internal/infra
               desc: usecase не знает про инфраструктуру
             - pkg: github.com/betharch/TripGo/internal/http
               desc: usecase не знает про транспорт
+            - pkg: github.com/betharch/TripGo/internal/grpc
+              desc: usecase не знает про транспорт
+            - pkg: github.com/twmb/franz-go
+              desc: usecase не знает про брокер, событие он отдаёт через свой интерфейс
+            - pkg: github.com/betharch/TripGo/internal/producer
+              desc: usecase знает только свой интерфейс событий, а не издателя
+            - pkg: github.com/betharch/TripGo/internal/consumer
+              desc: usecase не знает, кто его вызывает
             - pkg: github.com/betharch/TripGo/internal/worker
               desc: usecase знает только свой интерфейс отмены, а не фоновый компонент
             - pkg: github.com/betharch/TripGo/internal/gateway
@@ -114,6 +132,7 @@ linters:
         transport:
           files:
             - "**/internal/http/**"
+            - "**/internal/grpc/**"
           deny:
             - pkg: github.com/betharch/TripGo/internal/repository
               desc: транспорт ходит в бд только через usecase
@@ -123,6 +142,10 @@ linters:
               desc: транспорт не знает про фоновые компоненты
             - pkg: github.com/betharch/TripGo/internal/gateway
               desc: транспорт не ходит в соседние сервисы
+            - pkg: github.com/betharch/TripGo/internal/producer
+              desc: транспорт не публикует события, это делает usecase
+            - pkg: github.com/betharch/TripGo/internal/consumer
+              desc: транспорт не знает про чтение команд
         worker:
           files:
             - "**/internal/worker/**"
@@ -136,7 +159,7 @@ linters:
             - pkg: github.com/Masterminds/squirrel
               desc: воркер не строит SQL
             - pkg: github.com/betharch/TripGo/internal/generated
-              desc: воркер не знает про сгенерированный HTTP-контракт
+              desc: воркер не знает про сгенерированные контракты, ни HTTP, ни gRPC
             - pkg: github.com/betharch/TripGo/internal/gateway
               desc: воркер знает только свой интерфейс гейтвея, а не реализацию
             - pkg: github.com/betharch/TripGo/internal/repository
@@ -145,6 +168,12 @@ linters:
               desc: воркер не знает про инфраструктуру
             - pkg: github.com/betharch/TripGo/internal/http
               desc: воркер не знает про транспорт
+            - pkg: github.com/betharch/TripGo/internal/grpc
+              desc: воркер не знает про транспорт
+            - pkg: github.com/betharch/TripGo/internal/producer
+              desc: воркер не публикует события
+            - pkg: github.com/betharch/TripGo/internal/consumer
+              desc: воркер не знает про чтение команд
         gateway:
           files:
             - "**/internal/gateway/**"
@@ -155,8 +184,10 @@ linters:
               desc: гейтвей не ходит в бд
             - pkg: github.com/Masterminds/squirrel
               desc: гейтвей не строит SQL
-            - pkg: github.com/betharch/TripGo/internal/generated
+            - pkg: github.com/betharch/TripGo/internal/generated$
               desc: гейтвей не знает про наш HTTP-контракт
+            - pkg: github.com/betharch/TripGo/internal/generated/trip
+              desc: гейтвей не знает про наш gRPC-контракт
             - pkg: github.com/betharch/TripGo/internal/usecase
               desc: гейтвей не знает про сценарии
             - pkg: github.com/betharch/TripGo/internal/worker
@@ -164,9 +195,75 @@ linters:
             - pkg: github.com/betharch/TripGo/internal/repository
               desc: гейтвей не знает про хранилище
             - pkg: github.com/betharch/TripGo/internal/infra
-              desc: гейтвей не знает про инфраструктуру, HTTP-клиент он получает готовым
+              desc: гейтвей не знает про инфраструктуру, gRPC-клиент он получает готовым
             - pkg: github.com/betharch/TripGo/internal/http
               desc: гейтвей не знает про входящий транспорт
+            - pkg: github.com/betharch/TripGo/internal/grpc
+              desc: гейтвей не знает про входящий транспорт
+            - pkg: github.com/betharch/TripGo/internal/producer
+              desc: гейтвей не публикует события
+            - pkg: github.com/betharch/TripGo/internal/consumer
+              desc: гейтвей не знает про чтение команд
+        producer:
+          files:
+            - "**/internal/producer/**"
+          deny:
+            - pkg: net/http
+              desc: издатель событий не знает про транспорт
+            - pkg: github.com/go-chi/chi
+              desc: издатель событий не знает про роутер
+            - pkg: github.com/jackc/pgx
+              desc: издатель событий не ходит в бд
+            - pkg: github.com/Masterminds/squirrel
+              desc: издатель событий не строит SQL
+            - pkg: github.com/betharch/TripGo/internal/generated
+              desc: издатель событий не знает про контракты HTTP и gRPC
+            - pkg: github.com/betharch/TripGo/internal/usecase
+              desc: издатель событий не знает про своего потребителя
+            - pkg: github.com/betharch/TripGo/internal/repository
+              desc: издатель событий не знает про хранилище
+            - pkg: github.com/betharch/TripGo/internal/infra
+              desc: издатель событий знает только свой интерфейс брокера, а не клиента
+            - pkg: github.com/betharch/TripGo/internal/http
+              desc: издатель событий не знает про транспорт
+            - pkg: github.com/betharch/TripGo/internal/grpc
+              desc: издатель событий не знает про транспорт
+            - pkg: github.com/betharch/TripGo/internal/worker
+              desc: издатель событий не знает про фоновые компоненты
+            - pkg: github.com/betharch/TripGo/internal/gateway
+              desc: издатель событий не ходит в соседние сервисы
+            - pkg: github.com/betharch/TripGo/internal/consumer
+              desc: издатель событий не знает про чтение команд
+        consumer:
+          files:
+            - "**/internal/consumer/**"
+          deny:
+            - pkg: net/http
+              desc: консьюмер не знает про HTTP
+            - pkg: github.com/go-chi/chi
+              desc: консьюмер не знает про роутер
+            - pkg: github.com/jackc/pgx
+              desc: консьюмер ходит в бд только через usecase
+            - pkg: github.com/Masterminds/squirrel
+              desc: консьюмер не строит SQL
+            - pkg: github.com/betharch/TripGo/internal/generated
+              desc: консьюмер не знает про контракты HTTP и gRPC
+            - pkg: github.com/betharch/TripGo/internal/usecase
+              desc: консьюмер знает только свой интерфейс сценария, а не реализацию
+            - pkg: github.com/betharch/TripGo/internal/repository
+              desc: консьюмер ходит в бд только через usecase
+            - pkg: github.com/betharch/TripGo/internal/infra
+              desc: консьюмер знает только свой интерфейс брокера, а не клиента
+            - pkg: github.com/betharch/TripGo/internal/http
+              desc: консьюмер не знает про другой транспорт
+            - pkg: github.com/betharch/TripGo/internal/grpc
+              desc: консьюмер не знает про другой транспорт
+            - pkg: github.com/betharch/TripGo/internal/worker
+              desc: консьюмер не знает про фоновые компоненты
+            - pkg: github.com/betharch/TripGo/internal/gateway
+              desc: консьюмер не ходит в соседние сервисы
+            - pkg: github.com/betharch/TripGo/internal/producer
+              desc: консьюмер не публикует события, в DLQ он пишет через свой интерфейс брокера
 
     # Запрещает обращения через идентификатор с подчёркиванием, поэтому пакеты
     # называем без snake_case: internal/adapter/http, а не internal/adapter/http_server.

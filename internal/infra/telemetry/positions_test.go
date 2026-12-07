@@ -17,6 +17,7 @@ const (
 	success   = "success"
 	failure   = "error"
 	cancelled = "cancelled"
+	duplicate = "duplicate"
 )
 
 func collect(t *testing.T, reader *sdkmetric.ManualReader) map[string]metricdata.Metrics {
@@ -77,7 +78,7 @@ func TestPositionMetricsMatchCatalog(t *testing.T) {
 	got := collect(t, reader)
 	assert.Len(t, got, 7)
 	assert.Equal(t, map[string]int64{"": 1}, sumByResult(t, got["tripgo.positions.saved"]))
-	assert.Equal(t, map[string]int64{"queued": 1, "duplicate": 0, "dropped": 2},
+	assert.Equal(t, map[string]int64{"queued": 1, duplicate: 0, "dropped": 2},
 		sumByResult(t, got["tripgo.stale_checks"]))
 
 	rowsRead := got["tripgo.stale_checks.rows_read"]
@@ -113,7 +114,7 @@ func TestPositionSeriesExistBeforeFirstEvent(t *testing.T) {
 
 	got := collect(t, reader)
 
-	assert.Equal(t, map[string]int64{"queued": 0, "duplicate": 0, "dropped": 0},
+	assert.Equal(t, map[string]int64{"queued": 0, duplicate: 0, "dropped": 0},
 		sumByResult(t, got["tripgo.stale_checks"]))
 	assert.Equal(t, map[string]int64{success: 0, failure: 0, cancelled: 0},
 		sumByResult(t, got["tripgo.position_requests"]))

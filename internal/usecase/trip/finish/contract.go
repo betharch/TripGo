@@ -23,4 +23,8 @@ type (
 	tripMetrics interface {
 		TripCompleted(ctx context.Context)
 	}
+
+	tripEvents interface {
+		TripCompleted(ctx context.Context, t model.Trip) error
+	}
 )

@@ -11,10 +11,17 @@ HTTP-сервис лабораторных работ курса «Разраб�
 В ЛР3 сервис принимает координаты поездки и отдаёт её маршрут. Поездки, от которых координат
 давно нет, он опрашивает через Push Service. Из заданий со звёздочкой сделана выборка батчами.
 
+В ЛР4 те же сценарии доступны по gRPC, а Push Service сервис вызывает по gRPC. Когда поездка
+завершается, он публикует событие в Kafka. Команды на создание поездки он читает из топика.
+Из двух заданий со звёздочкой сделана сквозная трассировка.
+
 ## Требования
 
 Go 1.26+, Docker, [`tripgoctl`](https://github.com/course-go-autumn-2026/course-infra), `make`, `curl`
 и `jq`, для `make lint` ещё `golangci-lint` v2. Ставить `oapi-codegen`, `goose` и `mockgen` не нужно: Makefile вызывает их через `go tool`.
+
+С ЛР4 для `make generate` нужен `protoc`, код в репозитории сгенерирован версией 33.4. Плагины
+`protoc-gen-go` и `protoc-gen-go-grpc` ставить не нужно, они тоже идут через `go tool`.
 
 ## Запуск
 
@@ -119,12 +126,83 @@ usecase (`Create`). Поэтому интерфейсы узкие и легко
 - `POSITION_WORKERS` (`4`): число воркеров;
 - `POSITION_QUEUE_SIZE` (`100`): размер очереди;
 - `POSITION_SCAN_BATCH_SIZE` (`100`): сколько поездок сканер читает одним запросом;
-- `PUSH_HTTP_URL`: адрес Push Service;
+- `PUSH_GRPC_ADDR`: адрес Push Service;
 - `PUSH_REQUEST_TIMEOUT` (`1s`): таймаут запроса в Push Service.
 
 Если очередь заполнена, сканер не ждёт. Поездку, которой не хватило места, он считает в
 `tripgo.stale_checks{result="dropped"}`, пишет `Warn` в лог и заканчивает обход. Поездка не
 теряется: на следующем тике она снова попадёт в выборку.
+
+## gRPC
+
+Контракт: [`contracts/proto/trip/v1/trip_service.proto`](contracts/proto/trip/v1/trip_service.proto),
+сервис `tripgo.trip.v1.TripService`. Сервер слушает `GRPC_ADDR`, health и reflection включены,
+так что методы видно через `grpcurl -plaintext localhost:9091 list`.
+
+| Метод | То же по HTTP |
+|---|---|
+| `CreateTrip` | `POST /api/v1/trips` |
+| `GetTrip` | `GET /api/v1/trips/{tripId}` |
+| `FinishTrip` | `POST /api/v1/trips/{tripId}/finish` |
+| `AddPosition` | `POST /api/v1/trips/{tripId}/positions` |
+| `ListPositions` | `GET /api/v1/trips/{tripId}/positions` |
+
+Оба транспорта вызывают одни и те же usecase. Ошибка превращается в код в одном месте,
+[`internal/grpc/domainerror`](internal/grpc/domainerror/domainerror.go):
+
+| Ошибка | HTTP | gRPC |
+|---|---|---|
+| запрос не прошёл проверку | `400` | `INVALID_ARGUMENT` |
+| поездка не найдена | `404 trip_not_found` | `NOT_FOUND` |
+| у водителя уже есть активная поездка | `409 driver_busy` | `ALREADY_EXISTS` |
+| поездка уже завершена | `409 trip_completed` | `FAILED_PRECONDITION` |
+| всё остальное | `500` | `INTERNAL` |
+
+Гейтвей Push Service переведён на gRPC. HTTP-реализация удалена, переменной `PUSH_HTTP_URL`
+больше нет.
+
+## События и команды
+
+Контракт: [`contracts/events/README.md`](contracts/events/README.md). Сообщения идут в JSON.
+
+| Топик | Что делает сервис | Ключ | Заголовки |
+|---|---|---|---|
+| `trip.events.v1` | пишет `TripCompletedEvent`, когда поездка завершена | `trip_id` | `event_type`, `event_id`, `content-type` |
+| `trip.commands.v1` | читает `CreateTripCommand` в группе `trip-service` | `driver_id` | `content-type` |
+| `trip.commands.v1.dlq` | пишет команды, которые не смог обработать | как у команды | как у команды и шесть `dlq.*` |
+
+К каждой записи, которую пишет, сервис добавляет заголовок `traceparent`. Если он есть у
+команды, её обработка продолжает трейс отправителя. В записи DLQ значение заголовка новое, от
+публикации в DLQ.
+
+Команда создаёт поездку так же, как `POST /api/v1/trips`. Её `command_id` пишется в
+`processed_commands` в одной транзакции с поездкой, поэтому повторная доставка вторую поездку
+не создаёт.
+
+Как консьюмер обрабатывает ошибки:
+
+1. Автокоммит выключен. Оффсет коммитится после каждого сообщения, когда оно обработано или
+   лежит в DLQ.
+2. Битый JSON, ошибка проверки, занятый водитель и сбой базы обрабатываются одинаково.
+   Сообщение уходит в `trip.commands.v1.dlq` с теми же ключом, телом и заголовками, к ним
+   добавляются `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`,
+   `dlq.original_offset` и `dlq.occurred_at`. В лог пишется `Error`, оффсет коммитится,
+   консьюмер читает дальше. Повторных попыток нет.
+3. Если запись в DLQ не удалась, оффсет не коммитится, и сервис останавливается с ошибкой.
+   После перезапуска сообщение придёт снова.
+4. При остановке сервиса текущая команда дорабатывается. Остальные прочитаются при следующем
+   запуске.
+5. Пока брокер недоступен, консьюмер пишет `Warn` и ждёт. HTTP и gRPC в это время работают,
+   `/ready` брокер не проверяет.
+
+### Где теряется событие
+
+`TripCompletedEvent` публикуется после коммита транзакции, которая завершает поездку. Если
+брокер не подтвердил запись за `BROKER_REQUEST_TIMEOUT`, поездка остаётся завершённой, клиент
+получает `200`, в логе появляется `Error`, а в метрике `tripgo.events.published{result="error"}`.
+Повторной отправки нет. Запись, которую брокер не успел подтвердить, иногда всё же доходит
+позже. Если процесс упал между коммитом и публикацией, события нет и следа в логе тоже нет.
+Это закроет outbox в ЛР5.
 
 ## Наблюдаемость
 
@@ -150,7 +228,12 @@ tripgoctl, примеры значений лежат в [`.env.example`](.env.e
 | `DATABASE_CONNECT_TIMEOUT` | таймаут подключения |
 | `DATABASE_QUERY_TIMEOUT` | таймаут запроса к БД и проверки `/ready` |
 | `HTTP_READ_HEADER_TIMEOUT`, `HTTP_READ_TIMEOUT`, `HTTP_WRITE_TIMEOUT`, `HTTP_IDLE_TIMEOUT` | таймауты HTTP-сервера |
-| `POSITION_*`, `PUSH_HTTP_URL`, `PUSH_REQUEST_TIMEOUT` | опрос устаревших поездок, описаны в разделе выше |
+| `POSITION_*`, `PUSH_GRPC_ADDR`, `PUSH_REQUEST_TIMEOUT` | опрос устаревших поездок, описаны в разделе выше |
+| `GRPC_ADDR` | адрес gRPC-сервера |
+| `BROKER_BROKERS` | адреса брокера через запятую |
+| `BROKER_REQUEST_TIMEOUT` | таймаут запроса к брокеру |
+| `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC` | топики событий, команд и DLQ |
+| `CONSUMER_GROUP` | группа консьюмера команд |
 | `OTEL_SERVICE_NAME` | имя сервиса в телеметрии и поле `service` в логах |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | адрес коллектора |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | только `http/protobuf` |
@@ -160,6 +243,7 @@ tripgoctl, примеры значений лежат в [`.env.example`](.env.e
 
 HTTP-таймауты и `OTEL_METRIC_EXPORT_INTERVAL` добавлены сверх переменных курса. Они лежат в секции `[env]` файла
 [`environment.toml`](environment.toml), и tripgoctl сам дописывает их в `.env`.
+`BROKER_REQUEST_TIMEOUT` тоже наша и лежит там же.
 
 ## Команды
 
@@ -179,6 +263,8 @@ make docker-run
 нужна. Тесты репозитория помечены тегом `integration` и запускаются через `make test-integration`
 на базе из `DATABASE_URL`, так что сначала нужны `tripgoctl environment start` и `make migrate`.
 Каждый такой тест сам создаёт свои данные и удаляет их, поэтому повторный запуск тоже проходит.
+С ЛР4 `make test-integration` запускает ещё тесты клиента брокера и консьюмера. Им нужен брокер
+из окружения, топики и группу они создают сами.
 
 ## Принятые решения
 
@@ -234,4 +320,8 @@ docker stop trip-service
 `docker` Makefile запускает без `OTEL_EXPORTER_OTLP_ENDPOINT`, иначе Docker CLI отправлял бы в
 Jaeger свои спаны под именем `trip-service`.
 
-Образ весит 35,3 МБ, в ЛР1 было 20,7 МБ: добавился OpenTelemetry.
+Образ весит 43,6 МБ, в ЛР1 было 20,7 МБ: добавились OpenTelemetry, gRPC и клиент Kafka.
+
+В ЛР4 контейнер публикует ещё gRPC на `127.0.0.1:19091`. Брокер из него недоступен: Redpanda
+объявляет клиентам адрес `localhost`. Поэтому в контейнере события не публикуются, команды не
+читаются, а `finish` отвечает на `BROKER_REQUEST_TIMEOUT` позже.

@@ -10,11 +10,17 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	"go.opentelemetry.io/otel/metric/noop"
+	"google.golang.org/grpc"
 
 	"github.com/betharch/TripGo/internal/config"
+	"github.com/betharch/TripGo/internal/consumer/tripcommands"
 	"github.com/betharch/TripGo/internal/gateway/push"
+	pushv1 "github.com/betharch/TripGo/internal/generated/push/v1"
+	addpositiongrpc "github.com/betharch/TripGo/internal/grpc/trip/addposition"
+	creategrpc "github.com/betharch/TripGo/internal/grpc/trip/create"
+	finishgrpc "github.com/betharch/TripGo/internal/grpc/trip/finish"
+	getgrpc "github.com/betharch/TripGo/internal/grpc/trip/get"
+	listpositionsgrpc "github.com/betharch/TripGo/internal/grpc/trip/listpositions"
 	"github.com/betharch/TripGo/internal/http/health"
 	"github.com/betharch/TripGo/internal/http/middleware"
 	addpositionhttp "github.com/betharch/TripGo/internal/http/trip/addposition"
@@ -22,9 +28,11 @@ import (
 	finishhttp "github.com/betharch/TripGo/internal/http/trip/finish"
 	gethttp "github.com/betharch/TripGo/internal/http/trip/get"
 	listpositionshttp "github.com/betharch/TripGo/internal/http/trip/listpositions"
+	"github.com/betharch/TripGo/internal/infra/kafka"
 	"github.com/betharch/TripGo/internal/infra/postgres"
 	"github.com/betharch/TripGo/internal/infra/postgres/transaction"
 	"github.com/betharch/TripGo/internal/infra/telemetry"
+	"github.com/betharch/TripGo/internal/producer/tripevents"
 	triprepo "github.com/betharch/TripGo/internal/repository/trip"
 	"github.com/betharch/TripGo/internal/usecase/trip/addposition"
 	"github.com/betharch/TripGo/internal/usecase/trip/create"
@@ -37,16 +45,25 @@ import (
 const scope = "github.com/betharch/TripGo"
 
 type Container struct {
-	Server *http.Server
-	Log    *slog.Logger
-	pool   *pgxpool.Pool
-	tel    *telemetry.Telemetry
+	Server      *http.Server
+	GRPC        *grpc.Server
+	Log         *slog.Logger
+	ConsumerErr chan error
+	pool        *pgxpool.Pool
+	tel         *telemetry.Telemetry
 
 	worker        *positions.Worker
-	pushTransport *http.Transport
+	pushConn      *grpc.ClientConn
+	broker        *kafka.Client
+	stopLag       func() error
 	stopScanner   context.CancelFunc
 	cancelWorkers context.CancelFunc
 	workerDone    chan struct{}
+
+	consumer       *tripcommands.Consumer
+	stopPolling    context.CancelFunc
+	cancelConsumer context.CancelFunc
+	consumerDone   chan struct{}
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -59,10 +76,16 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	if err != nil {
 		return nil, errors.Join(err, shutdownTelemetry(ctx, tel, cfg.ShutdownTimeout))
 	}
-	c := &Container{Log: log, pool: pool, tel: tel}
+	c := &Container{Log: log, ConsumerErr: make(chan error, 1), pool: pool, tel: tel}
 
 	handler, err := c.wire(ctx, cfg)
 	if err != nil {
+		if c.pushConn != nil {
+			err = errors.Join(err, c.pushConn.Close())
+		}
+		if c.broker != nil {
+			err = errors.Join(err, c.broker.Close(ctx))
+		}
 		pool.Close()
 		return nil, errors.Join(err, shutdownTelemetry(ctx, tel, cfg.ShutdownTimeout))
 	}
@@ -79,6 +102,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 
 func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, error) {
 	meter := c.tel.MeterProvider.Meter(scope)
+	tracer := c.tel.TracerProvider.Tracer(scope)
 	tripMetrics, err := telemetry.NewTripMetrics(ctx, meter)
 	if err != nil {
 		return nil, err
@@ -87,20 +111,29 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	if err != nil {
 		return nil, err
 	}
+	messagingMetrics, err := telemetry.NewMessagingMetrics(ctx, meter, tripevents.TripCompletedType)
+	if err != nil {
+		return nil, err
+	}
 	activeRequests, err := middleware.Metrics(meter)
+	if err != nil {
+		return nil, err
+	}
+	interceptors, err := grpcInterceptors(c.Log, tracer, c.tel.Propagator, meter)
 	if err != nil {
 		return nil, err
 	}
 
 	tx := transaction.NewManager(c.pool, cfg.DB.QueryTimeout)
 	repo := triprepo.New(c.pool, cfg.DB.QueryTimeout)
-	gateway, err := c.pushGateway(cfg)
+	c.pushConn, err = newPushConn(cfg.Push.Addr, tracer, c.tel.Propagator, meter)
 	if err != nil {
 		return nil, err
 	}
+	gateway := push.New(pushv1.NewPushServiceClient(c.pushConn), cfg.Push.RequestTimeout)
 	c.worker = positions.New(repo, gateway, positionMetrics,
 		positions.NewTicker(cfg.Positions.CheckInterval),
-		c.tel.TracerProvider.Tracer(scope), c.Log,
+		tracer, c.Log,
 		positions.Config{
 			Workers:       cfg.Positions.Workers,
 			QueueSize:     cfg.Positions.QueueSize,
@@ -112,12 +145,37 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 		return nil, err
 	}
 
+	c.broker, err = kafka.New(cfg.Broker, c.tel.TracerProvider, c.tel.MeterProvider, c.tel.Propagator)
+	if err != nil {
+		return nil, err
+	}
+	c.stopLag, err = telemetry.ObserveConsumerLag(meter, c.consumerLag)
+	if err != nil {
+		return nil, err
+	}
+	tripEvents := tripevents.New(c.broker, messagingMetrics, cfg.Broker.EventsTopic, time.Now)
+
+	createTrip := create.New(repo, tx, tripMetrics, c.Log, time.Now)
+	getTrip := get.New(repo)
+	finishTrip := finish.New(repo, tx, tripMetrics, tripEvents, c.Log, time.Now)
+	addPosition := addposition.New(repo, tx, c.worker, positionMetrics, time.Now)
+	listPositions := listpositions.New(repo)
+	c.consumer = tripcommands.New(c.broker, createTrip, messagingMetrics, tracer, c.tel.Propagator, c.Log, time.Now, cfg.Broker.DLQTopic)
+
+	c.GRPC = newGRPCServer(grpcServer{
+		create:        creategrpc.New(createTrip, c.Log),
+		get:           getgrpc.New(getTrip, c.Log),
+		finish:        finishgrpc.New(finishTrip, c.Log),
+		addPosition:   addpositiongrpc.New(addPosition, c.Log),
+		listPositions: listpositionsgrpc.New(listPositions, c.Log),
+	}, interceptors...)
+
 	srv := server{
-		create:        createhttp.New(create.New(repo, tx, tripMetrics, c.Log, time.Now), c.Log),
-		get:           gethttp.New(get.New(repo), c.Log),
-		finish:        finishhttp.New(finish.New(repo, tx, tripMetrics, c.Log, time.Now), c.Log),
-		addPosition:   addpositionhttp.New(addposition.New(repo, tx, c.worker, positionMetrics, time.Now), c.Log),
-		listPositions: listpositionshttp.New(listpositions.New(repo), c.Log),
+		create:        createhttp.New(createTrip, c.Log),
+		get:           gethttp.New(getTrip, c.Log),
+		finish:        finishhttp.New(finishTrip, c.Log),
+		addPosition:   addpositionhttp.New(addPosition, c.Log),
+		listPositions: listpositionshttp.New(listPositions, c.Log),
 		health:        health.New(c.pool, cfg.DB.QueryTimeout, c.Log),
 	}
 	return newRouter(srv,
@@ -128,25 +186,12 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	), nil
 }
 
-func (c *Container) pushGateway(cfg config.Config) (*push.Gateway, error) {
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return nil, errors.New("default HTTP transport is not *http.Transport")
-	}
-	c.pushTransport = base.Clone()
-	c.pushTransport.MaxIdleConnsPerHost = cfg.Positions.Workers
-	client := &http.Client{
-		Timeout: cfg.Push.RequestTimeout,
-		Transport: otelhttp.NewTransport(c.pushTransport,
-			otelhttp.WithTracerProvider(c.tel.TracerProvider),
-			otelhttp.WithMeterProvider(noop.NewMeterProvider()),
-			otelhttp.WithPropagators(c.tel.Propagator),
-		),
-	}
-	return push.New(cfg.Push.URL, client)
+func (c *Container) Start(ctx context.Context) {
+	c.startWorkers(ctx)
+	c.startConsumer(ctx)
 }
 
-func (c *Container) Start(ctx context.Context) {
+func (c *Container) startWorkers(ctx context.Context) {
 	ctx, c.cancelWorkers = context.WithCancel(context.WithoutCancel(ctx))
 	scanning, stopScanner := context.WithCancel(ctx)
 	c.stopScanner = stopScanner
@@ -157,14 +202,36 @@ func (c *Container) Start(ctx context.Context) {
 	}()
 }
 
-func (c *Container) Shutdown(ctx context.Context) error {
-	if err := c.Server.Shutdown(ctx); err != nil {
-		c.Log.Error("graceful shutdown timed out, closing connections forcibly", "error", err)
-		_ = c.Server.Close()
-	}
+func (c *Container) startConsumer(ctx context.Context) {
+	ctx, c.cancelConsumer = context.WithCancel(context.WithoutCancel(ctx))
+	polling, stopPolling := context.WithCancel(ctx)
+	c.stopPolling = stopPolling
+	c.consumerDone = make(chan struct{})
+	go func() {
+		defer close(c.consumerDone)
+		if err := c.consumer.Run(ctx, polling); err != nil {
+			c.ConsumerErr <- err
+		}
+	}()
+}
 
+func (c *Container) consumerLag(ctx context.Context) (int64, bool) {
+	lag, err := c.broker.Lag(ctx)
+	if err != nil {
+		c.Log.WarnContext(ctx, "consumer lag is unknown", "error", err)
+		return 0, false
+	}
+	return lag, true
+}
+
+func (c *Container) Shutdown(ctx context.Context) error {
+	c.stopServers(ctx)
+	c.stopConsumer(ctx)
 	c.stopScannerAndDrainWorkers(ctx)
-	c.pushTransport.CloseIdleConnections()
+	if err := c.pushConn.Close(); err != nil {
+		c.Log.Warn("push service connection close failed", "error", err)
+	}
+	c.closeBroker(ctx)
 
 	closed := make(chan struct{})
 	go func() {
@@ -183,6 +250,61 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	}
 	c.Log.Info("shutdown completed")
 	return nil
+}
+
+func (c *Container) stopServers(ctx context.Context) {
+	grpcStopped := make(chan struct{})
+	go func() {
+		defer close(grpcStopped)
+		c.GRPC.GracefulStop()
+	}()
+
+	if err := c.Server.Shutdown(ctx); err != nil {
+		c.Log.Error("graceful shutdown timed out, closing connections forcibly", "error", err)
+		_ = c.Server.Close()
+	}
+
+	select {
+	case <-grpcStopped:
+	case <-ctx.Done():
+		c.Log.Error("graceful shutdown timed out, stopping grpc calls forcibly")
+		c.GRPC.Stop()
+	}
+}
+
+func (c *Container) stopConsumer(ctx context.Context) {
+	if c.consumerDone == nil {
+		return
+	}
+	c.stopPolling()
+	select {
+	case <-c.consumerDone:
+	case <-ctx.Done():
+		c.Log.Error("shutdown budget exceeded, cancelling command in flight")
+		c.cancelConsumer()
+		<-c.consumerDone
+	}
+	c.cancelConsumer()
+}
+
+func (c *Container) closeBroker(ctx context.Context) {
+	c.stopLagObservation(ctx)
+	if err := c.broker.Close(ctx); err != nil {
+		c.Log.Warn("broker client close failed", "error", err)
+	}
+}
+
+func (c *Container) stopLagObservation(ctx context.Context) {
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.stopLag() }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			c.Log.Warn("consumer lag observation stop failed", "error", err)
+		}
+	case <-ctx.Done():
+		c.Log.Warn("consumer lag observation stop timed out")
+	}
 }
 
 func (c *Container) stopScannerAndDrainWorkers(ctx context.Context) {
