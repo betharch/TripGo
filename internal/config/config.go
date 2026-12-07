@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
+	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -14,9 +15,11 @@ const otlpProtocol = "http/protobuf"
 
 type Config struct {
 	HTTP            HTTP
+	GRPC            GRPC
 	DB              DB
 	Positions       Positions
 	Push            Push
+	Broker          Broker
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 	ServiceName     string
@@ -31,7 +34,16 @@ type Positions struct {
 }
 
 type Push struct {
-	URL            string
+	Addr           string
+	RequestTimeout time.Duration
+}
+
+type Broker struct {
+	Brokers        []string
+	EventsTopic    string
+	CommandsTopic  string
+	DLQTopic       string
+	Group          string
 	RequestTimeout time.Duration
 }
 
@@ -41,6 +53,10 @@ type HTTP struct {
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
+}
+
+type GRPC struct {
+	Addr string
 }
 
 type DB struct {
@@ -62,6 +78,7 @@ func Load() (Config, error) {
 			WriteTimeout:      p.duration("HTTP_WRITE_TIMEOUT"),
 			IdleTimeout:       p.duration("HTTP_IDLE_TIMEOUT"),
 		},
+		GRPC: GRPC{Addr: p.required("GRPC_ADDR")},
 		DB: DB{
 			URL:             p.required("DATABASE_URL"),
 			MaxConns:        p.intAtLeast("DATABASE_MAX_CONNS", 1),
@@ -78,8 +95,16 @@ func Load() (Config, error) {
 			ScanBatchSize: int(p.intAtLeast("POSITION_SCAN_BATCH_SIZE", 1)),
 		},
 		Push: Push{
-			URL:            p.httpURL("PUSH_HTTP_URL"),
+			Addr:           p.hostPort("PUSH_GRPC_ADDR"),
 			RequestTimeout: p.duration("PUSH_REQUEST_TIMEOUT"),
+		},
+		Broker: Broker{
+			Brokers:        p.hostPorts("BROKER_BROKERS"),
+			EventsTopic:    p.required("TRIP_EVENTS_TOPIC"),
+			CommandsTopic:  p.required("TRIP_COMMANDS_TOPIC"),
+			DLQTopic:       p.required("TRIP_COMMANDS_DLQ_TOPIC"),
+			Group:          p.required("CONSUMER_GROUP"),
+			RequestTimeout: p.duration("BROKER_REQUEST_TIMEOUT"),
 		},
 		LogLevel:        p.level("LOG_LEVEL"),
 		ShutdownTimeout: p.duration("SHUTDOWN_TIMEOUT"),
@@ -152,17 +177,36 @@ func (p *parser) intAtLeast(name string, minValue int32) int32 {
 	return int32(n)
 }
 
-func (p *parser) httpURL(name string) string {
+func (p *parser) hostPort(name string) string {
 	raw := p.required(name)
 	if raw == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		p.fail(name, errors.New("must be an http or https URL with a host"))
+	if !isHostPort(raw) {
+		p.fail(name, errors.New("must be an address in the form host:port"))
 		return ""
 	}
 	return raw
+}
+
+func (p *parser) hostPorts(name string) []string {
+	raw := p.required(name)
+	if raw == "" {
+		return nil
+	}
+	addrs := strings.Split(raw, ",")
+	for _, addr := range addrs {
+		if !isHostPort(addr) {
+			p.fail(name, errors.New("must be a comma-separated list of host:port addresses"))
+			return nil
+		}
+	}
+	return addrs
+}
+
+func isHostPort(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	return err == nil && host != "" && port != ""
 }
 
 func (p *parser) level(name string) slog.Level {

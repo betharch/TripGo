@@ -40,13 +40,23 @@ func run() error {
 	if err != nil {
 		return errors.Join(fmt.Errorf("listen %s: %w", cfg.HTTP.Addr, err), shutdown(c, cfg.ShutdownTimeout))
 	}
+	grpcLn, err := net.Listen("tcp", cfg.GRPC.Addr)
+	if err != nil {
+		return errors.Join(fmt.Errorf("listen %s: %w", cfg.GRPC.Addr, err), ln.Close(), shutdown(c, cfg.ShutdownTimeout))
+	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- c.Server.Serve(ln) }()
-	c.Log.Info("trip-service started", "addr", ln.Addr().String())
+	grpcServeErr := make(chan error, 1)
+	go func() { grpcServeErr <- c.GRPC.Serve(grpcLn) }()
+	c.Log.Info("trip-service started", "addr", ln.Addr().String(), "grpc_addr", grpcLn.Addr().String())
 
 	select {
 	case err := <-serveErr:
 		return errors.Join(fmt.Errorf("serve http: %w", err), shutdown(c, cfg.ShutdownTimeout))
+	case err := <-grpcServeErr:
+		return errors.Join(fmt.Errorf("serve grpc: %w", err), shutdown(c, cfg.ShutdownTimeout))
+	case err := <-c.ConsumerErr:
+		return errors.Join(fmt.Errorf("consume commands: %w", err), shutdown(c, cfg.ShutdownTimeout))
 	case <-ctx.Done():
 		stop()
 	}

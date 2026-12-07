@@ -4,7 +4,9 @@ export
 BIN            := bin/trip-service
 IMAGE          := trip-service:dev
 MIGRATIONS_DIR := migrations
-COVERPKG       := ./internal/domain/...,./internal/usecase/...
+PROTO_DIR      := contracts/proto
+GENERATED_DIR  := internal/generated
+COVERPKG      := ./internal/domain/...,./internal/usecase/...
 COVERPROFILE   := coverage.out
 
 .PHONY: build run test test-integration lint generate clean \
@@ -22,12 +24,18 @@ test:
 	go tool cover -func=$(COVERPROFILE) | tail -n 1
 
 test-integration: check-db-url
-	go test -race -count=1 -tags=integration ./internal/repository/...
+	go test -race -count=1 -tags=integration ./internal/repository/... ./internal/infra/kafka/... ./internal/container/...
 
 lint:
 	golangci-lint run ./...
 
 generate:
+	protoc -I $(PROTO_DIR) \
+		--plugin=protoc-gen-go=$$(go tool -n protoc-gen-go) \
+		--plugin=protoc-gen-go-grpc=$$(go tool -n protoc-gen-go-grpc) \
+		--go_out=$(GENERATED_DIR) --go_opt=paths=source_relative \
+		--go-grpc_out=$(GENERATED_DIR) --go-grpc_opt=paths=source_relative \
+		$(PROTO_DIR)/trip/v1/trip_service.proto $(PROTO_DIR)/push/v1/push.proto
 	go generate ./...
 
 clean:

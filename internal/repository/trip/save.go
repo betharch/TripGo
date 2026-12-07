@@ -40,6 +40,25 @@ func (r *Repo) Save(ctx context.Context, t model.Trip) error {
 	return nil
 }
 
+func (r *Repo) SaveCommand(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	query, args, err := psql.Insert("processed_commands").
+		Columns("command_id", "trip_id").
+		Values(commandID, tripID).
+		Suffix("ON CONFLICT (command_id) DO NOTHING").
+		ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build insert command query: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	tag, err := r.db(ctx).Exec(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("insert command: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (r *Repo) Complete(ctx context.Context, t model.Trip) error {
 	query, args, err := psql.Update("trips").
 		Set("status", string(t.Status)).

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package tripgo.trip.v1;
 
-option go_package = "github.com/example/tripgo/gen/trip/v1;tripv1";
+option go_package = "github.com/betharch/TripGo/internal/generated/trip/v1;tripv1";
 
 import "google/protobuf/timestamp.proto";
 
@@ -74,10 +74,10 @@ message AddPositionRequest {
 }
 
 message ListPositionsRequest {
+  reserved 2 to 4;
+  reserved "from", "to", "limit";
+
   string trip_id = 1;
-  google.protobuf.Timestamp from = 2;
-  google.protobuf.Timestamp to = 3;
-  int32 limit = 4;
 }
 
 message ListPositionsResponse {
