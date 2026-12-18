@@ -2,127 +2,93 @@ package push_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/betharch/TripGo/internal/gateway/push"
+	pushv1 "github.com/betharch/TripGo/internal/generated/push/v1"
 )
+
+const waitTimeout = 5 * time.Second
 
 var (
 	tripID   = uuid.MustParse("1f0a9c62-4a1c-4f2e-9d33-2a4bb0f0b111")
 	driverID = uuid.MustParse("8860b315-ec86-42eb-a17c-7c163d721ff5")
 )
 
-type contractRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Title       string            `json:"title"`
-	Body        string            `json:"body"`
-	Data        map[string]string `json:"data"`
+type sendFunc func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+
+type pushStub struct {
+	pushv1.UnimplementedPushServiceServer
+	send sendFunc
 }
 
-type received struct {
-	method      string
-	path        string
-	contentType string
-	body        contractRequest
-	decodeErr   error
+func (s pushStub) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.send(ctx, req)
 }
 
-type closeCounter struct {
-	base   http.RoundTripper
-	opened atomic.Int32
-	closed atomic.Int32
+func accept(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return &pushv1.SendPushResponse{MessageId: "m-1"}, nil
 }
 
-type countedBody struct {
-	io.ReadCloser
-	closed *atomic.Int32
-}
-
-func (b countedBody) Close() error {
-	b.closed.Add(1)
-	return b.ReadCloser.Close()
-}
-
-func (c *closeCounter) RoundTrip(r *http.Request) (*http.Response, error) {
-	resp, err := c.base.RoundTrip(r)
-	if err != nil {
-		return nil, err
-	}
-	c.opened.Add(1)
-	resp.Body = countedBody{ReadCloser: resp.Body, closed: &c.closed}
-	return resp, nil
-}
-
-func newGateway(t *testing.T, handler http.HandlerFunc) (*push.Gateway, *closeCounter) {
+func newGateway(t *testing.T, timeout time.Duration, send sendFunc) *push.Gateway {
 	t.Helper()
-	srv := httptest.NewServer(handler)
-	transport := &http.Transport{}
-	counter := &closeCounter{base: transport}
-	t.Cleanup(func() {
-		transport.CloseIdleConnections()
-		srv.Close()
-	})
-	gateway, err := push.New(srv.URL, &http.Client{Transport: counter})
-	require.NoError(t, err)
-	return gateway, counter
-}
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(srv, pushStub{send: send})
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(lis) }()
 
-func respond(status int) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"message_id":"m-1","accepted_at":"2026-11-20T12:00:00Z"}`))
-	}
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, conn.Close())
+		srv.Stop()
+		assert.NoError(t, <-served)
+	})
+	return push.New(pushv1.NewPushServiceClient(conn), timeout)
 }
 
 func TestRequestPositionSendsContractRequest(t *testing.T) {
-	got := make(chan received, 1)
-	gateway, _ := newGateway(t, func(w http.ResponseWriter, r *http.Request) {
-		rec := received{method: r.Method, path: r.URL.Path, contentType: r.Header.Get("Content-Type")}
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		rec.decodeErr = dec.Decode(&rec.body)
-		got <- rec
-		w.WriteHeader(http.StatusAccepted)
+	got := make(chan *pushv1.SendPushRequest, 1)
+	gateway := newGateway(t, waitTimeout, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		got <- req
+		return accept(ctx, req)
 	})
 
 	err := gateway.RequestPosition(t.Context(), tripID, driverID)
 
 	require.NoError(t, err)
-	rec := <-got
-	assert.Equal(t, http.MethodPost, rec.method)
-	assert.Equal(t, "/api/v1/push", rec.path)
-	assert.Equal(t, "application/json", rec.contentType)
-	require.NoError(t, rec.decodeErr)
-	assert.NoError(t, uuid.Validate(rec.body.RequestID))
-	assert.Equal(t, contractRequest{
-		RequestID:   rec.body.RequestID,
-		RecipientID: driverID.String(),
-		Kind:        "REQUEST_POSITION",
+	req := <-got
+	assert.NoError(t, uuid.Validate(req.GetRequestId()))
+	want := &pushv1.SendPushRequest{
+		RequestId:   req.GetRequestId(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID.String()},
-	}, rec.body)
+	}
+	assert.True(t, proto.Equal(want, req), "got %v", req)
 }
 
 func TestRequestPositionUsesNewRequestIDForEveryAttempt(t *testing.T) {
 	ids := make(chan string, 2)
-	gateway, _ := newGateway(t, func(w http.ResponseWriter, r *http.Request) {
-		var body contractRequest
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		ids <- body.RequestID
-		w.WriteHeader(http.StatusAccepted)
+	gateway := newGateway(t, waitTimeout, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		ids <- req.GetRequestId()
+		return accept(ctx, req)
 	})
 
 	require.NoError(t, gateway.RequestPosition(t.Context(), tripID, driverID))
@@ -132,68 +98,102 @@ func TestRequestPositionUsesNewRequestIDForEveryAttempt(t *testing.T) {
 }
 
 func TestRequestPositionClassifiesResponses(t *testing.T) {
+	sentinels := []error{push.ErrTransport, push.ErrUnavailable, push.ErrRejected}
 	tests := []struct {
-		name   string
-		status int
-		want   error
+		name string
+		code codes.Code
+		want error
 	}{
-		{name: "accepted", status: http.StatusAccepted},
-		{name: "bad request", status: http.StatusBadRequest, want: push.ErrRejected},
-		{name: "not found", status: http.StatusNotFound, want: push.ErrRejected},
-		{name: "rate limited", status: http.StatusTooManyRequests, want: push.ErrUnavailable},
-		{name: "internal error", status: http.StatusInternalServerError, want: push.ErrUnavailable},
-		{name: "unavailable", status: http.StatusServiceUnavailable, want: push.ErrUnavailable},
+		{name: "accepted", code: codes.OK},
+		{name: "injected failure", code: codes.Unavailable, want: push.ErrUnavailable},
+		{name: "rate limited", code: codes.ResourceExhausted, want: push.ErrUnavailable},
+		{name: "deadline expired on the server", code: codes.DeadlineExceeded, want: push.ErrTransport},
+		{name: "cancelled on the server", code: codes.Canceled, want: push.ErrTransport},
+		{name: "invalid request", code: codes.InvalidArgument, want: push.ErrRejected},
+		{name: "server failure", code: codes.Internal, want: push.ErrRejected},
+		{name: "unknown method", code: codes.Unimplemented, want: push.ErrRejected},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gateway, counter := newGateway(t, respond(tt.status))
+			gateway := newGateway(t, waitTimeout, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+				if tt.code != codes.OK {
+					return nil, status.Error(tt.code, "stub answer")
+				}
+				return accept(ctx, req)
+			})
 
 			err := gateway.RequestPosition(t.Context(), tripID, driverID)
 
 			if tt.want == nil {
 				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, tt.want)
-				assert.NotErrorIs(t, err, push.ErrTransport)
+				return
 			}
-			assert.Equal(t, int32(1), counter.opened.Load())
-			assert.Equal(t, int32(1), counter.closed.Load())
+			for _, sentinel := range sentinels {
+				assert.Equal(t, errors.Is(tt.want, sentinel), errors.Is(err, sentinel), sentinel.Error())
+			}
+			assert.Equal(t, tt.code, status.Code(err))
+			assert.ErrorContains(t, err, "code = "+tt.code.String())
 		})
 	}
 }
 
-func TestRequestPositionStopsAtContextDeadline(t *testing.T) {
-	release := make(chan struct{})
-	gateway, _ := newGateway(t, func(http.ResponseWriter, *http.Request) {
-		<-release
+func TestRequestPositionSendsItsDeadlineToTheServer(t *testing.T) {
+	left := make(chan time.Duration, 1)
+	gateway := newGateway(t, time.Hour, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			left <- 0
+		} else {
+			left <- time.Until(deadline)
+		}
+		return accept(ctx, req)
 	})
-	t.Cleanup(func() { close(release) })
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
+
+	require.NoError(t, gateway.RequestPosition(t.Context(), tripID, driverID))
+
+	got := <-left
+	assert.Greater(t, got, 59*time.Minute)
+	assert.LessOrEqual(t, got, time.Hour)
+}
+
+func TestRequestPositionStopsAtItsTimeout(t *testing.T) {
+	gateway := newGateway(t, 50*time.Millisecond, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(waitTimeout):
+		}
+		return accept(ctx, req)
+	})
+
+	err := gateway.RequestPosition(t.Context(), tripID, driverID)
+
+	require.ErrorIs(t, err, push.ErrTransport)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+}
+
+func TestRequestPositionKeepsCallerCancellation(t *testing.T) {
+	gateway := newGateway(t, waitTimeout, accept)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
 	err := gateway.RequestPosition(ctx, tripID, driverID)
 
 	require.ErrorIs(t, err, push.ErrTransport)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, codes.Canceled, status.Code(err))
 }
 
 func TestRequestPositionReportsUnreachableService(t *testing.T) {
 	refused := errors.New("connect: connection refused")
-	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
-		return nil, refused
-	}}
-	gateway, err := push.New("http://push.invalid", &http.Client{Transport: transport})
+	conn, err := grpc.NewClient("passthrough:///push.invalid",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return nil, refused }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+	gateway := push.New(pushv1.NewPushServiceClient(conn), waitTimeout)
 
 	err = gateway.RequestPosition(t.Context(), tripID, driverID)
 
-	require.ErrorIs(t, err, push.ErrTransport)
-	require.ErrorIs(t, err, refused)
-	assert.NotErrorIs(t, err, push.ErrUnavailable)
-}
-
-func TestNewRejectsBrokenURL(t *testing.T) {
-	_, err := push.New("http://local host", &http.Client{})
-
-	require.Error(t, err)
+	require.ErrorIs(t, err, push.ErrUnavailable)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.ErrorContains(t, err, refused.Error())
 }

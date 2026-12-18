@@ -3,6 +3,7 @@ set -eu
 
 IMAGE=${IMAGE:-trip-service:dev}
 HOST_PORT=${HOST_PORT:-18080}
+GRPC_HOST_PORT=${GRPC_HOST_PORT:-19091}
 
 if ! docker info >/dev/null 2>&1; then
     echo "Docker не запущен или недоступен" >&2
@@ -39,22 +40,24 @@ db_node_port=$(node_port PostgreSQL "$db_port")
 DATABASE_URL=$(printf '%s' "$DATABASE_URL" | sed "s#@[^:/]*:[0-9][0-9]*/#@${node}:${db_node_port}/#")
 export DATABASE_URL
 
-push_port=$(printf '%s' "${PUSH_HTTP_URL:-}" | sed -n 's#^http://[^:/]*:\([0-9][0-9]*\).*#\1#p')
+push_port=$(printf '%s' "${PUSH_GRPC_ADDR:-}" | sed -n 's#^[^:/]*:\([0-9][0-9]*\)$#\1#p')
 push_node_port=$(node_port "Push Service" "$push_port")
-PUSH_HTTP_URL="http://${node}:${push_node_port}"
-export PUSH_HTTP_URL
+PUSH_GRPC_ADDR="${node}:${push_node_port}"
+export PUSH_GRPC_ADDR
 
 shutdown_secs=$(printf '%s' "${SHUTDOWN_TIMEOUT:-}" | sed -n 's/^\([0-9][0-9]*\)s$/\1/p')
 stop_timeout=$(( ${shutdown_secs:-10} + 5 ))
 
-echo "trip-service: http://127.0.0.1:${HOST_PORT}, PostgreSQL: ${node}:${db_node_port}, Push Service: ${node}:${push_node_port} (сеть kind), stop-timeout ${stop_timeout}s"
+echo "trip-service: http://127.0.0.1:${HOST_PORT}, gRPC 127.0.0.1:${GRPC_HOST_PORT}, PostgreSQL: ${node}:${db_node_port}, Push Service: ${node}:${push_node_port} (сеть kind), stop-timeout ${stop_timeout}s"
 
 exec docker run --rm --name trip-service \
     --network kind \
     --stop-timeout "$stop_timeout" \
     -p "127.0.0.1:${HOST_PORT}:8080" \
+    -p "127.0.0.1:${GRPC_HOST_PORT}:9091" \
     --env-file .env \
     -e HTTP_ADDR=:8080 \
+    -e GRPC_ADDR=:9091 \
     -e DATABASE_URL \
-    -e PUSH_HTTP_URL \
+    -e PUSH_GRPC_ADDR \
     "$IMAGE"

@@ -25,6 +25,46 @@ func New(repo tripRepository, tx txManager, metrics tripMetrics, log *slog.Logge
 }
 
 func (u *Usecase) Create(ctx context.Context, in model.NewTrip) (model.Trip, error) {
+	created, err := u.newTrip(in)
+	if err != nil {
+		return model.Trip{}, err
+	}
+
+	err = u.tx.Do(ctx, func(ctx context.Context) error {
+		return u.save(ctx, created)
+	})
+	if err != nil {
+		return model.Trip{}, err
+	}
+
+	u.report(ctx, created)
+	return created, nil
+}
+
+func (u *Usecase) CreateByCommand(ctx context.Context, commandID uuid.UUID, in model.NewTrip) (bool, error) {
+	created, err := u.newTrip(in)
+	if err != nil {
+		return false, err
+	}
+
+	isNew := false
+	err = u.tx.Do(ctx, func(ctx context.Context) error {
+		var err error
+		isNew, err = u.repo.SaveCommand(ctx, commandID, created.ID)
+		if err != nil || !isNew {
+			return err
+		}
+		return u.save(ctx, created)
+	})
+	if err != nil || !isNew {
+		return false, err
+	}
+
+	u.report(ctx, created)
+	return true, nil
+}
+
+func (u *Usecase) newTrip(in model.NewTrip) (model.Trip, error) {
 	id, err := uuid.NewV7()
 	if err != nil {
 		return model.Trip{}, fmt.Errorf("generate trip id: %w", err)
@@ -33,24 +73,22 @@ func (u *Usecase) Create(ctx context.Context, in model.NewTrip) (model.Trip, err
 	if err != nil {
 		return model.Trip{}, err
 	}
-	created := model.Trip(t)
+	return model.Trip(t), nil
+}
 
-	err = u.tx.Do(ctx, func(ctx context.Context) error {
-		if err := u.repo.Save(ctx, created); err != nil {
-			return err
-		}
-		return u.repo.AddStatusChange(ctx, model.StatusChange{
-			TripID:    created.ID,
-			To:        trip.StatusActive,
-			Reason:    "trip created",
-			ChangedAt: created.StartedAt,
-		})
-	})
-	if err != nil {
-		return model.Trip{}, err
+func (u *Usecase) save(ctx context.Context, t model.Trip) error {
+	if err := u.repo.Save(ctx, t); err != nil {
+		return err
 	}
+	return u.repo.AddStatusChange(ctx, model.StatusChange{
+		TripID:    t.ID,
+		To:        trip.StatusActive,
+		Reason:    "trip created",
+		ChangedAt: t.StartedAt,
+	})
+}
 
+func (u *Usecase) report(ctx context.Context, t model.Trip) {
 	u.metrics.TripCreated(ctx)
-	u.log.InfoContext(ctx, "trip created", "trip_id", created.ID.String())
-	return created, nil
+	u.log.InfoContext(ctx, "trip created", "trip_id", t.ID.String())
 }

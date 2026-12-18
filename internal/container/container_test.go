@@ -149,7 +149,7 @@ func TestWorkersOutliveSignalContextAndStopOnShutdown(t *testing.T) {
 	}, trip)
 	signal, interrupt := context.WithCancel(t.Context())
 
-	c.Start(signal)
+	c.startWorkers(signal)
 	interrupt()
 
 	tick(t, ticks, "scanner stopped together with the signal context")
@@ -173,7 +173,7 @@ func TestExpiredBudgetAbortsRequestInFlightAndWaitsForWorkers(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}, trip)
-	c.Start(t.Context())
+	c.startWorkers(t.Context())
 	tick(t, ticks, "scanner did not take the tick")
 	receive(t, requested, "worker did not start the request")
 	expired, cancel := context.WithCancel(t.Context())

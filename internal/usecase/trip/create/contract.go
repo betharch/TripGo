@@ -4,6 +4,8 @@ package create
 import (
 	"context"
 
+	"github.com/google/uuid"
+
 	"github.com/betharch/TripGo/internal/model"
 )
 
@@ -11,6 +13,7 @@ type (
 	tripRepository interface {
 		Save(ctx context.Context, t model.Trip) error
 		AddStatusChange(ctx context.Context, c model.StatusChange) error
+		SaveCommand(ctx context.Context, commandID, tripID uuid.UUID) (bool, error)
 	}
 
 	txManager interface {

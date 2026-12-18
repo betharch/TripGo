@@ -14,6 +14,7 @@ import (
 	reflect "reflect"
 
 	model "github.com/betharch/TripGo/internal/model"
+	uuid "github.com/google/uuid"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -67,6 +68,21 @@ func (m *MocktripRepository) Save(ctx context.Context, t model.Trip) error {
 func (mr *MocktripRepositoryMockRecorder) Save(ctx, t any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Save", reflect.TypeOf((*MocktripRepository)(nil).Save), ctx, t)
+}
+
+// SaveCommand mocks base method.
+func (m *MocktripRepository) SaveCommand(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SaveCommand", ctx, commandID, tripID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SaveCommand indicates an expected call of SaveCommand.
+func (mr *MocktripRepositoryMockRecorder) SaveCommand(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SaveCommand", reflect.TypeOf((*MocktripRepository)(nil).SaveCommand), ctx, commandID, tripID)
 }
 
 // MocktxManager is a mock of txManager interface.

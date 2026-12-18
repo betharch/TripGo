@@ -1,6 +1,6 @@
 schema_version = 1
-lab = 3
-components = ["postgres", "observability", "push"]
+lab = 4
+components = ["postgres", "observability", "push", "redpanda"]
 
 [env]
 HTTP_READ_HEADER_TIMEOUT = "2s"
@@ -9,3 +9,4 @@ HTTP_WRITE_TIMEOUT = "20s"
 HTTP_IDLE_TIMEOUT = "60s"
 OTEL_METRIC_EXPORT_INTERVAL = "5000"
 POSITION_SCAN_BATCH_SIZE = "100"
+BROKER_REQUEST_TIMEOUT = "2s"

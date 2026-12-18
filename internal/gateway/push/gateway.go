@@ -1,22 +1,16 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"time"
 
 	"github.com/google/uuid"
-)
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-const (
-	pushPath            = "api/v1/push"
-	kindRequestPosition = "REQUEST_POSITION"
-	maxDrainBytes       = 4 << 10
+	pushv1 "github.com/betharch/TripGo/internal/generated/push/v1"
 )
 
 var (
@@ -25,57 +19,33 @@ var (
 	ErrRejected    = errors.New("push service rejected the request")
 )
 
-type request struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data"`
-}
-
 type Gateway struct {
-	endpoint string
-	client   *http.Client
+	client  pushv1.PushServiceClient
+	timeout time.Duration
 }
 
-func New(baseURL string, client *http.Client) (*Gateway, error) {
-	endpoint, err := url.JoinPath(baseURL, pushPath)
-	if err != nil {
-		return nil, fmt.Errorf("build push service URL: %w", err)
-	}
-	return &Gateway{endpoint: endpoint, client: client}, nil
+func New(client pushv1.PushServiceClient, timeout time.Duration) *Gateway {
+	return &Gateway{client: client, timeout: timeout}
 }
 
 func (g *Gateway) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	body, err := json.Marshal(request{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID.String(),
-		Kind:        kindRequestPosition,
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+
+	_, err := g.client.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID.String()},
 	})
-	if err != nil {
-		return fmt.Errorf("encode push request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTransport, err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
-		_ = resp.Body.Close()
-	}()
-
-	switch {
-	case resp.StatusCode == http.StatusAccepted:
+	switch status.Code(err) {
+	case codes.OK:
 		return nil
-	case resp.StatusCode >= http.StatusInternalServerError, resp.StatusCode == http.StatusTooManyRequests:
-		return fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
+	case codes.Unavailable, codes.ResourceExhausted:
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	case codes.DeadlineExceeded, codes.Canceled:
+		return fmt.Errorf("%w: %w", ErrTransport, err)
 	default:
-		return fmt.Errorf("%w: status %d", ErrRejected, resp.StatusCode)
+		return fmt.Errorf("%w: %w", ErrRejected, err)
 	}
 }
