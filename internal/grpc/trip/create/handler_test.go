@@ -117,6 +117,11 @@ func TestCreateRejectsInvalidRequest(t *testing.T) {
 			change:      func(r *tripv1.CreateTripRequest) { r.EndPoint = nil },
 			wantMessage: "end_point is required",
 		},
+		{
+			name:        "missing price",
+			change:      func(r *tripv1.CreateTripRequest) { r.Price = 0 },
+			wantMessage: "price is required",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,6 +136,21 @@ func TestCreateRejectsInvalidRequest(t *testing.T) {
 			assert.Equal(t, tt.wantMessage, status.Convert(err).Message())
 		})
 	}
+}
+
+func TestCreateLeavesPriceRangeToDomain(t *testing.T) {
+	uc := NewMockusecase(gomock.NewController(t))
+	in := wantInput()
+	in.Price = -1
+	uc.EXPECT().Create(gomock.Any(), in).
+		Return(model.Trip{}, &trip.ValidationError{Field: "price", Reason: "must be greater than or equal to 0"})
+	req := validRequest()
+	req.Price = -1
+
+	_, err := handle(uc, req)
+
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	assert.Equal(t, "price must be greater than or equal to 0", status.Convert(err).Message())
 }
 
 func TestCreateRejectsEmptyRequest(t *testing.T) {

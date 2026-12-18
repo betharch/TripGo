@@ -28,6 +28,9 @@ func params(req *tripv1.CreateTripRequest) (model.NewTrip, error) {
 	if err != nil {
 		return model.NewTrip{}, err
 	}
+	if req.GetPrice() == 0 {
+		return model.NewTrip{}, required("price")
+	}
 	return model.NewTrip{UserID: userID, DriverID: driverID, Start: start, End: end, Price: req.GetPrice()}, nil
 }
 
