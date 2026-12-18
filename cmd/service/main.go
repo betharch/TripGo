@@ -55,8 +55,6 @@ func run() error {
 		return errors.Join(fmt.Errorf("serve http: %w", err), shutdown(c, cfg.ShutdownTimeout))
 	case err := <-grpcServeErr:
 		return errors.Join(fmt.Errorf("serve grpc: %w", err), shutdown(c, cfg.ShutdownTimeout))
-	case err := <-c.ConsumerErr:
-		return errors.Join(fmt.Errorf("consume commands: %w", err), shutdown(c, cfg.ShutdownTimeout))
 	case <-ctx.Done():
 		stop()
 	}

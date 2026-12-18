@@ -102,9 +102,9 @@ func startLiveConsumer(t *testing.T) liveConsumer {
 	createTrip := create.New(triprepo.New(pool, liveTimeout), transaction.NewManager(pool, liveTimeout),
 		tripMetrics, log, time.Now)
 	l.c = &Container{
-		Log: log, ConsumerErr: make(chan error, 1), broker: broker,
+		Log: log, broker: broker,
 		consumer: tripcommands.New(broker, createTrip, messagingMetrics,
-			l.tracer, propagation.TraceContext{}, log, time.Now, l.dlq),
+			l.tracer, propagation.TraceContext{}, log, time.Now, pauseOf(liveTimeout), l.dlq),
 	}
 	l.c.startConsumer(t.Context())
 	t.Cleanup(func() {
@@ -112,7 +112,6 @@ func startLiveConsumer(t *testing.T) liveConsumer {
 		defer cancel()
 		l.c.stopConsumer(ctx)
 		assert.NoError(t, broker.Close(ctx))
-		assert.Empty(t, l.c.ConsumerErr)
 	})
 	return l
 }

@@ -54,10 +54,9 @@ func newConsuming(t *testing.T, log *slog.Logger, b brokerStub, commands command
 	metrics, err := telemetry.NewMessagingMetrics(t.Context(), metricnoop.NewMeterProvider().Meter("test"))
 	require.NoError(t, err)
 	return &Container{
-		Log:         log,
-		ConsumerErr: make(chan error, 1),
-		consumer: tripcommands.New(b, commands, metrics,
-			tracenoop.NewTracerProvider().Tracer("test"), propagation.TraceContext{}, log, time.Now, "commands.dlq"),
+		Log: log,
+		consumer: tripcommands.New(b, commands, metrics, tracenoop.NewTracerProvider().Tracer("test"),
+			propagation.TraceContext{}, log, time.Now, pauseOf(time.Hour), "commands.dlq"),
 	}
 }
 
@@ -80,6 +79,16 @@ func send[T any](t *testing.T, ch chan<- T, value T, failure string) {
 	case <-time.After(waitTimeout):
 		t.Fatal(failure)
 	}
+}
+
+func stopConsumer(t *testing.T, c *Container) {
+	t.Helper()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		c.stopConsumer(context.Background())
+	}()
+	receive(t, returned, "shutdown step did not return")
 }
 
 func assertConsumerStopped(t *testing.T, c *Container, failure string) {
@@ -105,10 +114,10 @@ func TestStartRunsWorkersAndConsumer(t *testing.T) {
 		handled <- commandID
 		return true, nil
 	})
-	c.consumer, c.ConsumerErr = consuming.consumer, consuming.ConsumerErr
+	c.consumer = consuming.consumer
 	commandID := uuid.New()
 	t.Cleanup(func() {
-		c.stopConsumer(context.Background())
+		stopConsumer(t, c)
 		c.stopScannerAndDrainWorkers(context.Background())
 	})
 
@@ -136,10 +145,9 @@ func TestConsumerOutlivesSignalContextAndStopsOnShutdown(t *testing.T) {
 	send(t, b.batches, commandBatch(commandID), "consumer stopped together with the signal context")
 	assert.Equal(t, commandID, receive(t, handled, "command was not processed after the signal context ended"))
 
-	c.stopConsumer(t.Context())
+	stopConsumer(t, c)
 
 	assertConsumerStopped(t, c, "consumer is still running after shutdown")
-	assert.Empty(t, c.ConsumerErr)
 }
 
 func TestStopWithinBudgetLetsCommandInFlightFinish(t *testing.T) {
@@ -203,25 +211,18 @@ func TestExpiredBudgetAbortsCommandInFlightAndWaitsForConsumer(t *testing.T) {
 	assertConsumerStopped(t, c, "shutdown step returned before the consumer stopped")
 	assert.Contains(t, logs.String(), `"level":"ERROR"`)
 	assert.Contains(t, logs.String(), "shutdown budget exceeded, cancelling command in flight")
-	assert.Empty(t, c.ConsumerErr)
 }
 
-func TestConsumerFailureIsReported(t *testing.T) {
-	b := brokerStub{
-		batches: make(chan [][]*kgo.Record),
-		dlqErr:  errors.New("publish to commands.dlq: context deadline exceeded"),
+func TestPauseOfStartsNewTimerOnEveryCall(t *testing.T) {
+	const length = 20 * time.Millisecond
+	pause := pauseOf(length)
+
+	for range 2 {
+		started := time.Now()
+		receive(t, pause(), "pause did not end")
+
+		assert.GreaterOrEqual(t, time.Since(started), length)
 	}
-	c := newConsuming(t, slog.New(slog.DiscardHandler), b, func(context.Context, uuid.UUID) (bool, error) {
-		return false, errors.New("usecase must not be called for a broken command")
-	})
-	c.startConsumer(t.Context())
-
-	send(t, b.batches, [][]*kgo.Record{{{Topic: commandsTopic, Value: []byte("not json")}}}, "consumer did not poll")
-
-	err := receive(t, c.ConsumerErr, "consumer failure was not reported")
-	require.ErrorIs(t, err, b.dlqErr)
-	c.stopConsumer(t.Context())
-	assertConsumerStopped(t, c, "consumer is still running after it failed")
 }
 
 func unreachableBroker(t *testing.T) *kafka.Client {

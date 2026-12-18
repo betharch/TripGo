@@ -45,12 +45,11 @@ import (
 const scope = "github.com/betharch/TripGo"
 
 type Container struct {
-	Server      *http.Server
-	GRPC        *grpc.Server
-	Log         *slog.Logger
-	ConsumerErr chan error
-	pool        *pgxpool.Pool
-	tel         *telemetry.Telemetry
+	Server *http.Server
+	GRPC   *grpc.Server
+	Log    *slog.Logger
+	pool   *pgxpool.Pool
+	tel    *telemetry.Telemetry
 
 	worker        *positions.Worker
 	pushConn      *grpc.ClientConn
@@ -76,7 +75,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	if err != nil {
 		return nil, errors.Join(err, shutdownTelemetry(ctx, tel, cfg.ShutdownTimeout))
 	}
-	c := &Container{Log: log, ConsumerErr: make(chan error, 1), pool: pool, tel: tel}
+	c := &Container{Log: log, pool: pool, tel: tel}
 
 	handler, err := c.wire(ctx, cfg)
 	if err != nil {
@@ -160,7 +159,8 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	finishTrip := finish.New(repo, tx, tripMetrics, tripEvents, c.Log, time.Now)
 	addPosition := addposition.New(repo, tx, c.worker, positionMetrics, time.Now)
 	listPositions := listpositions.New(repo)
-	c.consumer = tripcommands.New(c.broker, createTrip, messagingMetrics, tracer, c.tel.Propagator, c.Log, time.Now, cfg.Broker.DLQTopic)
+	c.consumer = tripcommands.New(c.broker, createTrip, messagingMetrics, tracer, c.tel.Propagator, c.Log, time.Now,
+		pauseOf(cfg.Broker.RequestTimeout), cfg.Broker.DLQTopic)
 
 	c.GRPC = newGRPCServer(grpcServer{
 		create:        creategrpc.New(createTrip, c.Log),
@@ -209,10 +209,12 @@ func (c *Container) startConsumer(ctx context.Context) {
 	c.consumerDone = make(chan struct{})
 	go func() {
 		defer close(c.consumerDone)
-		if err := c.consumer.Run(ctx, polling); err != nil {
-			c.ConsumerErr <- err
-		}
+		c.consumer.Run(ctx, polling)
 	}()
+}
+
+func pauseOf(d time.Duration) func() <-chan time.Time {
+	return func() <-chan time.Time { return time.After(d) }
 }
 
 func (c *Container) consumerLag(ctx context.Context) (int64, bool) {

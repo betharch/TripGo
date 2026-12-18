@@ -33,6 +33,7 @@ const (
 	commandsTopic = "trip.commands.test"
 	dlqTopic      = "trip.commands.test.dlq"
 	waitTimeout   = 3 * time.Second
+	pauseBuffer   = 8
 
 	userID   = "5cb72c04-7650-45c9-a79b-bcdba0631e0c"
 	driverID = "8860b315-ec86-42eb-a17c-7c163d721ff5"
@@ -65,7 +66,8 @@ type harness struct {
 	abort   context.CancelFunc
 	stop    context.CancelFunc
 	done    chan struct{}
-	err     error
+	pauses  chan time.Time
+	paused  chan struct{}
 }
 
 func TestMain(m *testing.M) {
@@ -84,6 +86,8 @@ func start(t *testing.T) *harness {
 		spans:   tracetest.NewSpanRecorder(),
 		polls:   make(chan polled),
 		done:    make(chan struct{}),
+		pauses:  make(chan time.Time, pauseBuffer),
+		paused:  make(chan struct{}, pauseBuffer),
 	}
 	h.broker.EXPECT().Poll(gomock.Any()).DoAndReturn(func(ctx context.Context) ([][]*kgo.Record, error) {
 		select {
@@ -95,17 +99,18 @@ func start(t *testing.T) *harness {
 	}).AnyTimes()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(h.spans))
 	consumer := tripcommands.New(h.broker, h.trips, h.metrics, tp.Tracer("test"), propagation.TraceContext{},
-		slog.New(slog.NewJSONHandler(h.logs, nil)), func() time.Time { return now }, dlqTopic)
+		slog.New(slog.NewJSONHandler(h.logs, nil)), func() time.Time { return now }, h.pause, dlqTopic)
 
 	ctx, abort := context.WithCancel(context.WithValue(t.Context(), consumerKey{}, "consumer"))
 	polling, stop := context.WithCancel(ctx)
 	h.abort, h.stop = abort, stop
 	go func() {
 		defer close(h.done)
-		h.err = consumer.Run(ctx, polling)
+		consumer.Run(ctx, polling)
 	}()
 	t.Cleanup(func() {
 		abort()
+		close(h.pauses)
 		<-h.done
 	})
 	return h
@@ -127,20 +132,24 @@ func (h *harness) handle(partitions ...[]*kgo.Record) {
 	h.deliver(polled{})
 }
 
-func (h *harness) result() error {
+func (h *harness) result() {
 	h.t.Helper()
 	select {
 	case <-h.done:
 	case <-time.After(waitTimeout):
 		h.t.Fatal("consumer did not stop")
 	}
-	return h.err
 }
 
-func (h *harness) stopped() error {
+func (h *harness) stopped() {
 	h.t.Helper()
 	h.stop()
-	return h.result()
+	h.result()
+}
+
+func (h *harness) pause() <-chan time.Time {
+	h.paused <- struct{}{}
+	return h.pauses
 }
 
 func (h *harness) logRecords() []map[string]any {
@@ -285,7 +294,7 @@ func TestValidCommandCreatesTripThenCommitsOffset(t *testing.T) {
 
 	h.handle([]*kgo.Record{r})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	assert.Equal(t, []map[string]any{started(), stoppedLog()}, h.logRecords())
 	spans := h.spans.Ended()
 	require.Len(t, spans, 1)
@@ -314,7 +323,7 @@ func TestRepeatedCommandIsSkippedAndCommitted(t *testing.T) {
 
 	h.handle([]*kgo.Record{r})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	assert.Equal(t, []map[string]any{
 		started(),
 		with(at(1, 7, info("repeated command skipped")), "command_id", commandID.String()),
@@ -340,7 +349,7 @@ func TestBrokenCommandGoesToDLQAndDoesNotBlockNextOne(t *testing.T) {
 
 	h.handle([]*kgo.Record{broken, next})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	cause := "command is not a JSON object: unexpected end of JSON input"
 	require.NotNil(t, dead)
 	assert.Equal(t, dlqTopic, dead.Topic)
@@ -466,7 +475,7 @@ func TestUnprocessedCommandCarriesItsReasonToDLQ(t *testing.T) {
 
 			h.handle([]*kgo.Record{r})
 
-			require.NoError(t, h.stopped())
+			h.stopped()
 			require.NotNil(t, dead)
 			assert.Equal(t, []byte(tc.body), dead.Value)
 			assert.Equal(t, dlqHeaders(tc.reason, tc.cause, "1", "12"), headers(dead))
@@ -491,29 +500,88 @@ func TestCommandFieldsOutsideContractAreIgnored(t *testing.T) {
 
 	h.handle([]*kgo.Record{r})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 }
 
-func TestFailedDLQWriteStopsConsumerWithoutCommit(t *testing.T) {
+func TestFailedDLQWriteIsRepeatedAfterPauseUntilBrokerAcknowledgesIt(t *testing.T) {
 	h := start(t)
-	commandID, healthy := command(0, 4)
 	broken := record(1, 9, "not json")
-	_, afterBroken := command(1, 10)
-	h.expectCreated(commandID, healthy)
-	brokerErr := errors.New("publish to trip.commands.test.dlq: context deadline exceeded")
-	h.broker.EXPECT().Produce(inConsumer(), gomock.Any()).Return(brokerErr)
+	afterID, afterBroken := command(1, 10)
+	timedOut := fmt.Errorf("publish to %s: %w", dlqTopic, context.DeadlineExceeded)
+	refused := errors.New("publish to trip.commands.test.dlq: INVALID_TOPIC_EXCEPTION")
+	var attempts []*kgo.Record
+	attempt := func(result error) any {
+		return h.broker.EXPECT().Produce(inConsumer(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *kgo.Record) error {
+				attempts = append(attempts, r)
+				return result
+			})
+	}
+	gomock.InOrder(append([]any{
+		attempt(timedOut),
+		attempt(refused),
+		attempt(nil),
+		h.metrics.EXPECT().CommandDeadLettered(inConsumer()),
+		h.broker.EXPECT().Commit(inConsumer(), broken).Return(nil),
+	}, h.created(afterID, afterBroken)...)...)
+	h.pauses <- now
+	h.pauses <- now
 
-	h.handle([]*kgo.Record{healthy}, []*kgo.Record{broken, afterBroken})
+	h.handle([]*kgo.Record{broken, afterBroken})
 
-	err := h.result()
-	require.ErrorIs(t, err, brokerErr)
-	assert.Equal(t, "dead-letter trip.commands.test[1] offset 9: "+
-		"publish to trip.commands.test.dlq: context deadline exceeded", err.Error())
+	h.stopped()
+	cause := "command is not a JSON object: invalid character 'o' in literal null (expecting 'u')"
+	require.Len(t, attempts, 3)
+	for _, dead := range attempts {
+		assert.Equal(t, dlqTopic, dead.Topic)
+		assert.Equal(t, dlqHeaders(invalidJSON, cause, "1", "9"), headers(dead))
+	}
+	assert.NotSame(t, attempts[0], attempts[1])
+	assert.NotSame(t, attempts[1], attempts[2])
+	assert.Len(t, h.paused, 2)
 	assert.Equal(t, []map[string]any{
 		started(),
-		at(1, 9, failure("command dlq publish failed", brokerErr.Error())),
+		at(1, 9, warn("command dlq publish failed", timedOut.Error())),
+		at(1, 9, warn("command dlq publish failed", refused.Error())),
+		with(at(1, 9, failure("command sent to dlq", cause)), "reason", invalidJSON),
 		stoppedLog(),
 	}, h.logRecords())
+}
+
+func TestStopDuringPauseBeforeNextDLQWriteLeavesCommandUncommitted(t *testing.T) {
+	h := start(t)
+	broken := record(1, 9, "not json")
+	_, afterBroken := command(1, 10)
+	brokerErr := fmt.Errorf("publish to %s: %w", dlqTopic, context.DeadlineExceeded)
+	h.broker.EXPECT().Produce(inConsumer(), gomock.Any()).Return(brokerErr)
+
+	h.deliver(polled{partitions: [][]*kgo.Record{{broken, afterBroken}}})
+	await(t, h.paused, "the consumer pauses after the failed dlq write")
+	h.stop()
+
+	h.result()
+	assert.Equal(t, []map[string]any{
+		started(),
+		at(1, 9, warn("command dlq publish failed", brokerErr.Error())),
+		stoppedLog(),
+	}, h.logRecords())
+}
+
+func TestAbortDuringDLQWriteNeitherRepeatsNorCommits(t *testing.T) {
+	h := start(t)
+	broken := record(0, 5, "not json")
+	_, afterBroken := command(0, 6)
+	h.broker.EXPECT().Produce(inConsumer(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ *kgo.Record) error {
+			h.abort()
+			return fmt.Errorf("publish to %s: %w", dlqTopic, ctx.Err())
+		})
+
+	h.deliver(polled{partitions: [][]*kgo.Record{{broken, afterBroken}}})
+
+	h.result()
+	assert.Empty(t, h.paused)
+	assert.Equal(t, []map[string]any{started(), stoppedLog()}, h.logRecords())
 }
 
 func TestAbortedProcessingIsNeitherDeadLetteredNorCommitted(t *testing.T) {
@@ -532,7 +600,7 @@ func TestAbortedProcessingIsNeitherDeadLetteredNorCommitted(t *testing.T) {
 	await(t, entered, "the command is being processed")
 	h.abort()
 
-	require.NoError(t, h.result())
+	h.result()
 	assert.Equal(t, []map[string]any{started(), stoppedLog()}, h.logRecords())
 }
 
@@ -557,7 +625,7 @@ func TestStopFinishesCurrentCommandAndLeavesRestOfBatch(t *testing.T) {
 	h.stop()
 	close(release)
 
-	require.NoError(t, h.result())
+	h.result()
 }
 
 func TestPartitionsAreHandledIndependentlyEachInOrder(t *testing.T) {
@@ -588,7 +656,7 @@ func TestPartitionsAreHandledIndependentlyEachInOrder(t *testing.T) {
 
 	h.handle([]*kgo.Record{a1, a2}, []*kgo.Record{b1, b2})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 }
 
 func TestPollErrorIsLoggedAndPollingContinues(t *testing.T) {
@@ -603,7 +671,7 @@ func TestPollErrorIsLoggedAndPollingContinues(t *testing.T) {
 	h.deliver(polled{partitions: [][]*kgo.Record{{first}}, err: fetchFailed})
 	h.handle([]*kgo.Record{second})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	assert.Equal(t, []map[string]any{
 		started(),
 		warn("command poll failed", sessionLost.Error()),
@@ -625,7 +693,7 @@ func TestFailedCommitIsLoggedAndNextCommandIsProcessed(t *testing.T) {
 
 	h.handle([]*kgo.Record{first, second})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	assert.Equal(t, []map[string]any{
 		started(),
 		at(2, 30, warn("command offset commit failed", commitErr.Error())),
@@ -650,7 +718,7 @@ func TestCommandWithTraceContextIsProcessedInPublisherTrace(t *testing.T) {
 
 	h.handle([]*kgo.Record{r})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	spans := h.spans.Ended()
 	require.Len(t, spans, 1)
 	process := spans[0]
@@ -679,7 +747,7 @@ func TestUnprocessedCommandWithTraceContextIsDeadLetteredInPublisherTrace(t *tes
 
 	h.handle([]*kgo.Record{broken})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	spans := h.spans.Ended()
 	require.Len(t, spans, 1)
 	process := spans[0]
@@ -699,7 +767,7 @@ func TestCommandWithBrokenTraceContextStartsItsOwnTrace(t *testing.T) {
 
 	h.handle([]*kgo.Record{r})
 
-	require.NoError(t, h.stopped())
+	h.stopped()
 	spans := h.spans.Ended()
 	require.Len(t, spans, 1)
 	assert.False(t, spans[0].Parent().IsValid())
