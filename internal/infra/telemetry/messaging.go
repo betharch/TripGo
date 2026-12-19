@@ -22,7 +22,7 @@ type MessagingMetrics struct {
 
 func NewMessagingMetrics(ctx context.Context, meter metric.Meter, eventTypes ...string) (*MessagingMetrics, error) {
 	published, err := meter.Int64Counter("tripgo.events.published",
-		metric.WithUnit("{event}"), metric.WithDescription("Outcome of publishing events; error means the event is lost."))
+		metric.WithUnit("{event}"), metric.WithDescription("Outcome of publish attempts; a failed attempt stays in the outbox and is retried."))
 	if err != nil {
 		return nil, fmt.Errorf("create tripgo.events.published: %w", err)
 	}
@@ -72,7 +72,7 @@ func (m *MessagingMetrics) EventPublished(ctx context.Context, eventType string)
 	m.published.Add(ctx, 1, eventPublished(eventType))
 }
 
-func (m *MessagingMetrics) EventLost(ctx context.Context, eventType string) {
+func (m *MessagingMetrics) EventPublishFailed(ctx context.Context, eventType string) {
 	m.published.Add(ctx, 1, eventLost(eventType))
 }
 

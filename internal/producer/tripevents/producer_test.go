@@ -34,14 +34,15 @@ type requestKey struct{}
 
 type deps struct {
 	broker   *Mockbroker
+	outbox   *Mockoutbox
 	metrics  *MockeventMetrics
 	producer *tripevents.Producer
 }
 
 func newDeps(t *testing.T) deps {
 	ctrl := gomock.NewController(t)
-	d := deps{broker: NewMockbroker(ctrl), metrics: NewMockeventMetrics(ctrl)}
-	d.producer = tripevents.New(d.broker, d.metrics, eventsTopic, func() time.Time { return now })
+	d := deps{broker: NewMockbroker(ctrl), outbox: NewMockoutbox(ctrl), metrics: NewMockeventMetrics(ctrl)}
+	d.producer = tripevents.New(d.broker, d.outbox, d.metrics, eventsTopic, func() time.Time { return now })
 	return d
 }
 
@@ -64,10 +65,10 @@ func finishedTrip() model.Trip {
 	}
 }
 
-func (d deps) capture(ctx context.Context, into *[]*kgo.Record) *gomock.Call {
-	return d.broker.EXPECT().Produce(ctx, gomock.Any()).
-		DoAndReturn(func(_ context.Context, record *kgo.Record) error {
-			*into = append(*into, record)
+func (d deps) saved(ctx context.Context, into *[]model.OutboxEvent) *gomock.Call {
+	return d.outbox.EXPECT().SaveOutboxEvent(ctx, gomock.Any()).
+		DoAndReturn(func(_ context.Context, e model.OutboxEvent) error {
+			*into = append(*into, e)
 			return nil
 		})
 }
@@ -80,41 +81,32 @@ func headers(record *kgo.Record) map[string]string {
 	return values
 }
 
-func eventIDInBody(t *testing.T, record *kgo.Record) string {
+func eventIDInBody(t *testing.T, payload []byte) string {
 	t.Helper()
 	var body struct {
 		EventID string `json:"event_id"`
 	}
-	require.NoError(t, json.Unmarshal(record.Value, &body))
+	require.NoError(t, json.Unmarshal(payload, &body))
 	return body.EventID
 }
 
-func TestTripCompletedPublishesContractEvent(t *testing.T) {
+func TestTripCompletedRecordsContractEventInOutbox(t *testing.T) {
 	d := newDeps(t)
 	ctx := requestContext(t)
-	var records []*kgo.Record
-	gomock.InOrder(
-		d.capture(ctx, &records),
-		d.metrics.EXPECT().EventPublished(ctx, eventType),
-	)
+	var events []model.OutboxEvent
+	d.saved(ctx, &events)
 
 	err := d.producer.TripCompleted(ctx, finishedTrip())
 
 	require.NoError(t, err)
-	require.Len(t, records, 1)
-	record := records[0]
-	assert.Equal(t, eventsTopic, record.Topic)
-	assert.Equal(t, "1f0a9c62-4a1c-4f2e-9d33-2a4bb0f0b111", string(record.Key))
-	eventID := eventIDInBody(t, record)
-	parsed, err := uuid.Parse(eventID)
-	require.NoError(t, err)
-	assert.Equal(t, parsed.String(), eventID)
-	assert.Len(t, record.Headers, 3)
-	assert.Equal(t, map[string]string{
-		"event_type":   eventType,
-		"event_id":     eventID,
-		"content-type": "application/json",
-	}, headers(record))
+	require.Len(t, events, 1)
+	event := events[0]
+	eventID := eventIDInBody(t, event.Payload)
+	assert.Equal(t, event.ID.String(), eventID)
+	assert.Equal(t, "trip", event.AggregateType)
+	assert.Equal(t, tripID, event.AggregateID)
+	assert.Equal(t, eventType, event.EventType)
+	assert.Zero(t, event.Attempts)
 	assert.JSONEq(t, `{
 		"event_id": "`+eventID+`",
 		"event_type": "trip.completed",
@@ -125,63 +117,107 @@ func TestTripCompletedPublishesContractEvent(t *testing.T) {
 		"started_at": "2026-08-24T12:00:00Z",
 		"finished_at": "2026-08-24T12:18:00.123456Z",
 		"occurred_at": "2026-08-24T12:18:00.25Z"
-	}`, string(record.Value))
+	}`, string(event.Payload))
 }
 
 func TestEveryEventGetsItsOwnID(t *testing.T) {
 	d := newDeps(t)
 	ctx := requestContext(t)
-	var records []*kgo.Record
-	d.capture(ctx, &records).Times(2)
-	d.metrics.EXPECT().EventPublished(ctx, eventType).Times(2)
+	var events []model.OutboxEvent
+	d.saved(ctx, &events).Times(2)
 
 	require.NoError(t, d.producer.TripCompleted(ctx, finishedTrip()))
 	require.NoError(t, d.producer.TripCompleted(ctx, finishedTrip()))
 
-	require.Len(t, records, 2)
-	first, second := eventIDInBody(t, records[0]), eventIDInBody(t, records[1])
-	assert.NotEqual(t, first, second)
-	assert.Equal(t, first, headers(records[0])["event_id"])
-	assert.Equal(t, second, headers(records[1])["event_id"])
+	require.Len(t, events, 2)
+	assert.NotEqual(t, events[0].ID, events[1].ID)
 }
 
-func TestTripCompletedCountsLostEventWhenBrokerFails(t *testing.T) {
+func TestTripCompletedFailsWhenOutboxFails(t *testing.T) {
+	d := newDeps(t)
+	ctx := requestContext(t)
+	dbErr := errors.New("insert outbox event: connection refused")
+	d.outbox.EXPECT().SaveOutboxEvent(ctx, gomock.Any()).Return(dbErr)
+
+	err := d.producer.TripCompleted(ctx, finishedTrip())
+
+	require.ErrorIs(t, err, dbErr)
+	assert.EqualError(t, err, "record trip.completed for trip 1f0a9c62-4a1c-4f2e-9d33-2a4bb0f0b111: "+
+		"insert outbox event: connection refused")
+}
+
+func TestTripCompletedDoesNotRecordUnfinishedTrip(t *testing.T) {
+	d := newDeps(t)
+	unfinished := finishedTrip()
+	unfinished.FinishedAt = nil
+
+	err := d.producer.TripCompleted(requestContext(t), unfinished)
+
+	require.ErrorContains(t, err, "trip has no finish time")
+}
+
+func TestTripCompletedDoesNotRecordEventItCannotEncode(t *testing.T) {
+	d := newDeps(t)
+	beyondJSON := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	trip := finishedTrip()
+	trip.FinishedAt = &beyondJSON
+
+	err := d.producer.TripCompleted(requestContext(t), trip)
+
+	require.ErrorContains(t, err, "encode event")
+}
+
+func storedEvent() model.OutboxEvent {
+	return model.OutboxEvent{
+		ID:            uuid.MustParse("9f1d2c8e-4b3a-4c1f-8e2d-77c0b5a1e934"),
+		AggregateType: "trip",
+		AggregateID:   tripID,
+		EventType:     eventType,
+		Payload:       []byte(`{"event_id": "9f1d2c8e-4b3a-4c1f-8e2d-77c0b5a1e934", "event_type": "trip.completed"}`),
+		Attempts:      2,
+	}
+}
+
+func TestPublishSendsStoredEventAsContractRecord(t *testing.T) {
+	d := newDeps(t)
+	ctx := requestContext(t)
+	var records []*kgo.Record
+	gomock.InOrder(
+		d.broker.EXPECT().Produce(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, r *kgo.Record) error {
+			records = append(records, r)
+			return nil
+		}),
+		d.metrics.EXPECT().EventPublished(ctx, eventType),
+	)
+	event := storedEvent()
+
+	require.NoError(t, d.producer.Publish(ctx, event))
+
+	require.Len(t, records, 1)
+	record := records[0]
+	assert.Equal(t, eventsTopic, record.Topic)
+	assert.Equal(t, tripID.String(), string(record.Key))
+	assert.Equal(t, event.Payload, record.Value)
+	assert.Len(t, record.Headers, 3)
+	assert.Equal(t, map[string]string{
+		"event_type":   eventType,
+		"event_id":     "9f1d2c8e-4b3a-4c1f-8e2d-77c0b5a1e934",
+		"content-type": "application/json",
+	}, headers(record))
+}
+
+func TestPublishCountsFailedAttempt(t *testing.T) {
 	d := newDeps(t)
 	ctx := requestContext(t)
 	brokerErr := errors.New("publish to trip.events.test: context deadline exceeded")
 	gomock.InOrder(
 		d.broker.EXPECT().Produce(ctx, gomock.Any()).Return(brokerErr),
-		d.metrics.EXPECT().EventLost(ctx, eventType),
+		d.metrics.EXPECT().EventPublishFailed(ctx, eventType),
 	)
 
-	err := d.producer.TripCompleted(ctx, finishedTrip())
+	err := d.producer.Publish(ctx, storedEvent())
 
 	require.ErrorIs(t, err, brokerErr)
-	assert.EqualError(t, err, "publish trip.completed for trip 1f0a9c62-4a1c-4f2e-9d33-2a4bb0f0b111: "+
+	assert.EqualError(t, err, "publish trip.completed 9f1d2c8e-4b3a-4c1f-8e2d-77c0b5a1e934: "+
 		"publish to trip.events.test: context deadline exceeded")
-}
-
-func TestTripCompletedDoesNotPublishUnfinishedTrip(t *testing.T) {
-	d := newDeps(t)
-	ctx := requestContext(t)
-	unfinished := finishedTrip()
-	unfinished.FinishedAt = nil
-	d.metrics.EXPECT().EventLost(ctx, eventType)
-
-	err := d.producer.TripCompleted(ctx, unfinished)
-
-	require.ErrorContains(t, err, "trip has no finish time")
-}
-
-func TestTripCompletedDoesNotPublishEventItCannotEncode(t *testing.T) {
-	d := newDeps(t)
-	ctx := requestContext(t)
-	beyondJSON := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
-	trip := finishedTrip()
-	trip.FinishedAt = &beyondJSON
-	d.metrics.EXPECT().EventLost(ctx, eventType)
-
-	err := d.producer.TripCompleted(ctx, trip)
-
-	require.ErrorContains(t, err, "encode event")
 }

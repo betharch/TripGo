@@ -5,6 +5,8 @@ import (
 	"context"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/betharch/TripGo/internal/model"
 )
 
 type (
@@ -12,8 +14,12 @@ type (
 		Produce(ctx context.Context, record *kgo.Record) error
 	}
 
+	outbox interface {
+		SaveOutboxEvent(ctx context.Context, e model.OutboxEvent) error
+	}
+
 	eventMetrics interface {
 		EventPublished(ctx context.Context, eventType string)
-		EventLost(ctx context.Context, eventType string)
+		EventPublishFailed(ctx context.Context, eventType string)
 	}
 )

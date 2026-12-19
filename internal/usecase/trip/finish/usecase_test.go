@@ -119,53 +119,47 @@ func TestFinishActiveTrip(t *testing.T) {
 	}, change)
 }
 
-func TestFinishPublishesCompletedTripAfterCommit(t *testing.T) {
+func TestFinishRecordsEventInTheSameTransaction(t *testing.T) {
 	d := newDeps(t)
-	d.expectStored()
-	type requestKey struct{}
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), requestKey{}, "request"))
-	defer cancel()
-	d.metrics.EXPECT().TripCompleted(gomock.Any())
-	var published model.Trip
-	d.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(eventCtx context.Context, tr model.Trip) error {
-			cancel()
-			assert.NoError(t, eventCtx.Err())
-			assert.Equal(t, "request", eventCtx.Value(requestKey{}))
-			assert.Nil(t, eventCtx.Value(txKey{}))
-			published = tr
-			return nil
-		})
-
-	got, err := d.uc.Finish(ctx, id)
-
-	require.NoError(t, err)
-	assert.Equal(t, trip.StatusCompleted, published.Status)
-	assert.Equal(t, got, published)
-	assert.Equal(t, []map[string]any{completedLog()}, logRecords(t, d.logs))
-}
-
-func TestFinishSucceedsWhenEventIsLost(t *testing.T) {
-	d := newDeps(t)
-	d.expectStored()
-	d.metrics.EXPECT().TripCompleted(gomock.Any())
-	publishErr := errors.New("publish trip.completed: context deadline exceeded")
-	d.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(publishErr)
+	d.repo.EXPECT().GetForUpdate(gomock.Any(), id).Return(activeTrip(), nil)
+	d.repo.EXPECT().Complete(gomock.Any(), gomock.Any()).Return(nil)
+	var recorded model.Trip
+	gomock.InOrder(
+		d.repo.EXPECT().AddStatusChange(gomock.Any(), gomock.Any()).Return(nil),
+		d.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(eventCtx context.Context, tr model.Trip) error {
+				assert.Equal(t, true, eventCtx.Value(txKey{}), "event recorded outside the transaction")
+				recorded = tr
+				return nil
+			}),
+		d.metrics.EXPECT().TripCompleted(gomock.Any()),
+	)
 
 	got, err := d.uc.Finish(context.Background(), id)
 
 	require.NoError(t, err)
-	assert.Equal(t, trip.StatusCompleted, got.Status)
-	assert.Equal(t, []map[string]any{
-		completedLog(),
-		{"level": "ERROR", "msg": "trip event publish failed", "trip_id": id.String(), "error": publishErr.Error()},
-	}, logRecords(t, d.logs))
+	assert.Equal(t, trip.StatusCompleted, recorded.Status)
+	assert.Equal(t, got, recorded)
+	assert.Equal(t, []map[string]any{completedLog()}, logRecords(t, d.logs))
 }
 
-func TestFinishDoesNotPublishWhenCommitFails(t *testing.T) {
+func TestFinishFailsWhenEventIsNotRecorded(t *testing.T) {
+	d := newDeps(t)
+	d.expectStored()
+	recordErr := errors.New("record trip.completed: insert outbox event: connection reset")
+	d.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(recordErr)
+
+	_, err := d.uc.Finish(context.Background(), id)
+
+	require.ErrorIs(t, err, recordErr)
+	assert.Empty(t, d.logs.String())
+}
+
+func TestFinishReportsNothingWhenCommitFails(t *testing.T) {
 	commitErr := errors.New("commit: connection reset")
 	d := newDepsCommitting(t, commitErr)
 	d.expectStored()
+	d.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any())
 
 	_, err := d.uc.Finish(context.Background(), id)
 
@@ -203,4 +197,17 @@ func TestFinishStorageFailure(t *testing.T) {
 	_, err := d.uc.Finish(context.Background(), id)
 
 	require.ErrorIs(t, err, storageErr)
+}
+
+func TestFinishDoesNotRecordEventWhenStatusChangeFails(t *testing.T) {
+	d := newDeps(t)
+	d.repo.EXPECT().GetForUpdate(gomock.Any(), id).Return(activeTrip(), nil)
+	d.repo.EXPECT().Complete(gomock.Any(), gomock.Any()).Return(nil)
+	storageErr := errors.New("insert status change: connection reset")
+	d.repo.EXPECT().AddStatusChange(gomock.Any(), gomock.Any()).Return(storageErr)
+
+	_, err := d.uc.Finish(context.Background(), id)
+
+	require.ErrorIs(t, err, storageErr)
+	assert.Empty(t, d.logs.String())
 }

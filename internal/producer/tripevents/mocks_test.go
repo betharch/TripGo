@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
+	model "github.com/betharch/TripGo/internal/model"
 	kgo "github.com/twmb/franz-go/pkg/kgo"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -55,6 +56,44 @@ func (mr *MockbrokerMockRecorder) Produce(ctx, record any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Produce", reflect.TypeOf((*Mockbroker)(nil).Produce), ctx, record)
 }
 
+// Mockoutbox is a mock of outbox interface.
+type Mockoutbox struct {
+	ctrl     *gomock.Controller
+	recorder *MockoutboxMockRecorder
+	isgomock struct{}
+}
+
+// MockoutboxMockRecorder is the mock recorder for Mockoutbox.
+type MockoutboxMockRecorder struct {
+	mock *Mockoutbox
+}
+
+// NewMockoutbox creates a new mock instance.
+func NewMockoutbox(ctrl *gomock.Controller) *Mockoutbox {
+	mock := &Mockoutbox{ctrl: ctrl}
+	mock.recorder = &MockoutboxMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *Mockoutbox) EXPECT() *MockoutboxMockRecorder {
+	return m.recorder
+}
+
+// SaveOutboxEvent mocks base method.
+func (m *Mockoutbox) SaveOutboxEvent(ctx context.Context, e model.OutboxEvent) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SaveOutboxEvent", ctx, e)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SaveOutboxEvent indicates an expected call of SaveOutboxEvent.
+func (mr *MockoutboxMockRecorder) SaveOutboxEvent(ctx, e any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SaveOutboxEvent", reflect.TypeOf((*Mockoutbox)(nil).SaveOutboxEvent), ctx, e)
+}
+
 // MockeventMetrics is a mock of eventMetrics interface.
 type MockeventMetrics struct {
 	ctrl     *gomock.Controller
@@ -79,16 +118,16 @@ func (m *MockeventMetrics) EXPECT() *MockeventMetricsMockRecorder {
 	return m.recorder
 }
 
-// EventLost mocks base method.
-func (m *MockeventMetrics) EventLost(ctx context.Context, eventType string) {
+// EventPublishFailed mocks base method.
+func (m *MockeventMetrics) EventPublishFailed(ctx context.Context, eventType string) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "EventLost", ctx, eventType)
+	m.ctrl.Call(m, "EventPublishFailed", ctx, eventType)
 }
 
-// EventLost indicates an expected call of EventLost.
-func (mr *MockeventMetricsMockRecorder) EventLost(ctx, eventType any) *gomock.Call {
+// EventPublishFailed indicates an expected call of EventPublishFailed.
+func (mr *MockeventMetricsMockRecorder) EventPublishFailed(ctx, eventType any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EventLost", reflect.TypeOf((*MockeventMetrics)(nil).EventLost), ctx, eventType)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EventPublishFailed", reflect.TypeOf((*MockeventMetrics)(nil).EventPublishFailed), ctx, eventType)
 }
 
 // EventPublished mocks base method.

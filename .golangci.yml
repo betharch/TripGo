@@ -264,6 +264,17 @@ linters:
               desc: консьюмер не ходит в соседние сервисы
             - pkg: github.com/betharch/TripGo/internal/producer
               desc: консьюмер не публикует события, в DLQ он пишет через свой интерфейс брокера
+        resilience:
+          files:
+            - "**/internal/resilience/**"
+            - "!$test"
+          deny:
+            - pkg: github.com/betharch/TripGo/internal/
+              desc: retry, лимитер и брейкер не знают про сервис, их собирает container
+            - pkg: google.golang.org/grpc
+              desc: какие ошибки повторять, решает тот, кто знает протокол
+            - pkg: go.opentelemetry.io/otel
+              desc: метрики механизмы пишут через свой интерфейс
 
     # Запрещает обращения через идентификатор с подчёркиванием, поэтому пакеты
     # называем без snake_case: internal/adapter/http, а не internal/adapter/http_server.

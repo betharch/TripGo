@@ -2,10 +2,12 @@ package container
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -23,8 +25,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/betharch/TripGo/internal/config"
 	"github.com/betharch/TripGo/internal/gateway/push"
 	pushv1 "github.com/betharch/TripGo/internal/generated/push/v1"
+	"github.com/betharch/TripGo/internal/infra/telemetry"
 )
 
 type sendPush func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
@@ -67,6 +71,18 @@ func servePush(t *testing.T, send sendPush) *countingListener {
 	return lis
 }
 
+func singleAttemptGateway(t *testing.T, conn *grpc.ClientConn) *push.Gateway {
+	t.Helper()
+	metrics, err := telemetry.NewResilienceMetrics(t.Context(), metricnoop.NewMeterProvider().Meter("test"), pushOperation)
+	require.NoError(t, err)
+	return newPushGateway(conn, config.Push{
+		RequestTimeout: waitTimeout,
+		Retry:          config.Retry{MaxAttempts: 1, Initial: time.Millisecond, Max: time.Millisecond, Multiplier: 1},
+		RateLimit:      config.RateLimit{RPS: 1000, Burst: 1000},
+		Breaker:        config.Breaker{FailureThreshold: 1000, OpenTimeout: time.Hour, SuccessThreshold: 1},
+	}, metrics, slog.New(slog.DiscardHandler))
+}
+
 func TestPushConnCarriesConcurrentCallsOverOneConnection(t *testing.T) {
 	const calls = 8
 	arrived := make(chan struct{}, calls)
@@ -83,7 +99,7 @@ func TestPushConnCarriesConcurrentCallsOverOneConnection(t *testing.T) {
 		propagation.TraceContext{}, metricnoop.NewMeterProvider().Meter("test"))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
-	gateway := push.New(pushv1.NewPushServiceClient(conn), waitTimeout)
+	gateway := singleAttemptGateway(t, conn)
 	results := make(chan error, calls)
 
 	for range calls {
@@ -130,7 +146,7 @@ func TestPushConnPropagatesTraceAndRecordsEveryCode(t *testing.T) {
 		sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test"))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
-	gateway := push.New(pushv1.NewPushServiceClient(conn), waitTimeout)
+	gateway := singleAttemptGateway(t, conn)
 
 	ctx, parent := tracer.Start(t.Context(), "positions.request")
 	for _, answer := range answers {

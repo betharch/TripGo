@@ -67,7 +67,7 @@ type harness struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	pauses  chan time.Time
-	paused  chan struct{}
+	paused  chan int
 }
 
 func TestMain(m *testing.M) {
@@ -87,7 +87,7 @@ func start(t *testing.T) *harness {
 		polls:   make(chan polled),
 		done:    make(chan struct{}),
 		pauses:  make(chan time.Time, pauseBuffer),
-		paused:  make(chan struct{}, pauseBuffer),
+		paused:  make(chan int, pauseBuffer),
 	}
 	h.broker.EXPECT().Poll(gomock.Any()).DoAndReturn(func(ctx context.Context) ([][]*kgo.Record, error) {
 		select {
@@ -147,8 +147,8 @@ func (h *harness) stopped() {
 	h.result()
 }
 
-func (h *harness) pause() <-chan time.Time {
-	h.paused <- struct{}{}
+func (h *harness) pause(retry int) <-chan time.Time {
+	h.paused <- retry
 	return h.pauses
 }
 
@@ -164,7 +164,7 @@ func (h *harness) logRecords() []map[string]any {
 	return records
 }
 
-func await(t *testing.T, signal <-chan struct{}, what string) {
+func await[T any](t *testing.T, signal <-chan T, what string) {
 	t.Helper()
 	select {
 	case <-signal:
@@ -538,7 +538,9 @@ func TestFailedDLQWriteIsRepeatedAfterPauseUntilBrokerAcknowledgesIt(t *testing.
 	}
 	assert.NotSame(t, attempts[0], attempts[1])
 	assert.NotSame(t, attempts[1], attempts[2])
-	assert.Len(t, h.paused, 2)
+	require.Len(t, h.paused, 2)
+	assert.Equal(t, 0, <-h.paused)
+	assert.Equal(t, 1, <-h.paused)
 	assert.Equal(t, []map[string]any{
 		started(),
 		at(1, 9, warn("command dlq publish failed", timedOut.Error())),
