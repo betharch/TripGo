@@ -44,7 +44,7 @@ func TestMessagingMetricsMatchCatalog(t *testing.T) {
 
 	m.EventPublished(t.Context(), tripCompleted)
 	m.EventPublished(t.Context(), tripCompleted)
-	m.EventLost(t.Context(), tripCompleted)
+	m.EventPublishFailed(t.Context(), tripCompleted)
 	m.CommandProcessed(t.Context())
 	m.CommandProcessed(t.Context())
 	m.CommandProcessed(t.Context())

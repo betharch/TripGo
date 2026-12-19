@@ -47,13 +47,16 @@ func (u *Usecase) Finish(ctx context.Context, id uuid.UUID) (model.Trip, error) 
 		if err := u.repo.Complete(ctx, finished); err != nil {
 			return err
 		}
-		return u.repo.AddStatusChange(ctx, model.StatusChange{
+		if err := u.repo.AddStatusChange(ctx, model.StatusChange{
 			TripID:    finished.ID,
 			From:      &stored.Status,
 			To:        finished.Status,
 			Reason:    "finished by driver",
 			ChangedAt: *finished.FinishedAt,
-		})
+		}); err != nil {
+			return err
+		}
+		return u.events.TripCompleted(ctx, finished)
 	})
 	if err != nil {
 		return model.Trip{}, err
@@ -61,8 +64,5 @@ func (u *Usecase) Finish(ctx context.Context, id uuid.UUID) (model.Trip, error) 
 
 	u.metrics.TripCompleted(ctx)
 	u.log.InfoContext(ctx, "trip completed", "trip_id", finished.ID.String())
-	if err := u.events.TripCompleted(context.WithoutCancel(ctx), finished); err != nil {
-		u.log.ErrorContext(ctx, "trip event publish failed", "trip_id", finished.ID.String(), "error", err)
-	}
 	return finished, nil
 }

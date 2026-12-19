@@ -21,9 +21,14 @@ import (
 	"github.com/betharch/TripGo/internal/infra/kafka"
 	"github.com/betharch/TripGo/internal/infra/telemetry"
 	"github.com/betharch/TripGo/internal/model"
+	"github.com/betharch/TripGo/internal/resilience/retry"
 )
 
 const commandsTopic = "commands"
+
+var hourPause = retry.Policy{Initial: time.Hour, Max: time.Hour, Multiplier: 1}
+
+func middle() float64 { return 0.5 }
 
 type brokerStub struct {
 	batches chan [][]*kgo.Record
@@ -56,7 +61,7 @@ func newConsuming(t *testing.T, log *slog.Logger, b brokerStub, commands command
 	return &Container{
 		Log: log,
 		consumer: tripcommands.New(b, commands, metrics, tracenoop.NewTracerProvider().Tracer("test"),
-			propagation.TraceContext{}, log, time.Now, pauseOf(time.Hour), "commands.dlq"),
+			propagation.TraceContext{}, log, time.Now, pauseOf(hourPause, middle, time.After), "commands.dlq"),
 	}
 }
 
@@ -100,7 +105,7 @@ func assertConsumerStopped(t *testing.T, c *Container, failure string) {
 	}
 }
 
-func TestStartRunsWorkersAndConsumer(t *testing.T) {
+func TestStartRunsWorkersConsumerAndPublisher(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	trip := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
 	requested := make(chan uuid.UUID, 1)
@@ -115,9 +120,13 @@ func TestStartRunsWorkersAndConsumer(t *testing.T) {
 		return true, nil
 	})
 	c.consumer = consuming.consumer
+	locked := make(chan struct{}, 1)
+	var outboxTicks chan<- time.Time
+	c.publisher, outboxTicks = newPublishing(t, log, pendingStub{locked: locked})
 	commandID := uuid.New()
 	t.Cleanup(func() {
 		stopConsumer(t, c)
+		stopPublisher(t, c, context.Background())
 		c.stopScannerAndDrainWorkers(context.Background())
 	})
 
@@ -127,6 +136,8 @@ func TestStartRunsWorkersAndConsumer(t *testing.T) {
 	assert.Equal(t, trip.ID, receive(t, requested, "workers were not started"))
 	send(t, b.batches, commandBatch(commandID), "consumer was not started")
 	assert.Equal(t, commandID, receive(t, handled, "command was not processed"))
+	tick(t, outboxTicks, "publisher was not started")
+	receive(t, locked, "publisher did not poll the outbox")
 }
 
 func TestConsumerOutlivesSignalContextAndStopsOnShutdown(t *testing.T) {
@@ -213,16 +224,20 @@ func TestExpiredBudgetAbortsCommandInFlightAndWaitsForConsumer(t *testing.T) {
 	assert.Contains(t, logs.String(), "shutdown budget exceeded, cancelling command in flight")
 }
 
-func TestPauseOfStartsNewTimerOnEveryCall(t *testing.T) {
-	const length = 20 * time.Millisecond
-	pause := pauseOf(length)
+func TestPauseOfGrowsWithEveryRetry(t *testing.T) {
+	var requested []time.Duration
+	ready := make(chan time.Time)
+	pause := pauseOf(retry.Policy{Initial: time.Second, Max: time.Minute, Multiplier: 2}, middle,
+		func(d time.Duration) <-chan time.Time {
+			requested = append(requested, d)
+			return ready
+		})
 
-	for range 2 {
-		started := time.Now()
-		receive(t, pause(), "pause did not end")
-
-		assert.GreaterOrEqual(t, time.Since(started), length)
+	for n := range 3 {
+		assert.Equal(t, (<-chan time.Time)(ready), pause(n))
 	}
+
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, requested)
 }
 
 func unreachableBroker(t *testing.T) *kafka.Client {

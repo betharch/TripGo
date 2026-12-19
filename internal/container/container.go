@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"time"
@@ -34,15 +35,22 @@ import (
 	"github.com/betharch/TripGo/internal/infra/telemetry"
 	"github.com/betharch/TripGo/internal/producer/tripevents"
 	triprepo "github.com/betharch/TripGo/internal/repository/trip"
+	"github.com/betharch/TripGo/internal/resilience/breaker"
+	"github.com/betharch/TripGo/internal/resilience/ratelimit"
+	"github.com/betharch/TripGo/internal/resilience/retry"
 	"github.com/betharch/TripGo/internal/usecase/trip/addposition"
 	"github.com/betharch/TripGo/internal/usecase/trip/create"
 	"github.com/betharch/TripGo/internal/usecase/trip/finish"
 	"github.com/betharch/TripGo/internal/usecase/trip/get"
 	"github.com/betharch/TripGo/internal/usecase/trip/listpositions"
+	"github.com/betharch/TripGo/internal/worker/outbox"
 	"github.com/betharch/TripGo/internal/worker/positions"
 )
 
-const scope = "github.com/betharch/TripGo"
+const (
+	scope         = "github.com/betharch/TripGo"
+	pushOperation = "push.request_position"
+)
 
 type Container struct {
 	Server *http.Server
@@ -63,6 +71,11 @@ type Container struct {
 	stopPolling    context.CancelFunc
 	cancelConsumer context.CancelFunc
 	consumerDone   chan struct{}
+
+	publisher       *outbox.Worker
+	stopTicking     context.CancelFunc
+	cancelPublisher context.CancelFunc
+	publisherDone   chan struct{}
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -114,6 +127,14 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	if err != nil {
 		return nil, err
 	}
+	resilienceMetrics, err := telemetry.NewResilienceMetrics(ctx, meter, pushOperation)
+	if err != nil {
+		return nil, err
+	}
+	outboxMetrics, err := telemetry.NewOutboxMetrics(ctx, meter)
+	if err != nil {
+		return nil, err
+	}
 	activeRequests, err := middleware.Metrics(meter)
 	if err != nil {
 		return nil, err
@@ -129,7 +150,7 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	if err != nil {
 		return nil, err
 	}
-	gateway := push.New(pushv1.NewPushServiceClient(c.pushConn), cfg.Push.RequestTimeout)
+	gateway := newPushGateway(c.pushConn, cfg.Push, resilienceMetrics, c.Log)
 	c.worker = positions.New(repo, gateway, positionMetrics,
 		positions.NewTicker(cfg.Positions.CheckInterval),
 		tracer, c.Log,
@@ -138,7 +159,7 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 			QueueSize:     cfg.Positions.QueueSize,
 			ScanBatchSize: cfg.Positions.ScanBatchSize,
 			StaleAfter:    cfg.Positions.StaleAfter,
-			PushTimeout:   cfg.Push.RequestTimeout,
+			PushTimeout:   cfg.Push.TaskTimeout,
 		})
 	if err := telemetry.ObservePositionQueue(meter, c.worker.QueueLen, c.worker.Busy); err != nil {
 		return nil, err
@@ -152,7 +173,10 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	if err != nil {
 		return nil, err
 	}
-	tripEvents := tripevents.New(c.broker, messagingMetrics, cfg.Broker.EventsTopic, time.Now)
+	tripEvents := tripevents.New(c.broker, repo, messagingMetrics, cfg.Broker.EventsTopic, time.Now)
+	policy := retry.Policy(cfg.Push.Retry)
+	c.publisher = outbox.New(tx, repo, tripEvents, outboxMetrics, positions.NewTicker(cfg.Outbox.PollInterval), c.Log,
+		retryInOf(policy, rand.Float64), cfg.Outbox.BatchSize)
 
 	createTrip := create.New(repo, tx, tripMetrics, c.Log, time.Now)
 	getTrip := get.New(repo)
@@ -160,7 +184,7 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 	addPosition := addposition.New(repo, tx, c.worker, positionMetrics, time.Now)
 	listPositions := listpositions.New(repo)
 	c.consumer = tripcommands.New(c.broker, createTrip, messagingMetrics, tracer, c.tel.Propagator, c.Log, time.Now,
-		pauseOf(cfg.Broker.RequestTimeout), cfg.Broker.DLQTopic)
+		pauseOf(policy, rand.Float64, time.After), cfg.Broker.DLQTopic)
 
 	c.GRPC = newGRPCServer(grpcServer{
 		create:        creategrpc.New(createTrip, c.Log),
@@ -189,6 +213,7 @@ func (c *Container) wire(ctx context.Context, cfg config.Config) (http.Handler, 
 func (c *Container) Start(ctx context.Context) {
 	c.startWorkers(ctx)
 	c.startConsumer(ctx)
+	c.startPublisher(ctx)
 }
 
 func (c *Container) startWorkers(ctx context.Context) {
@@ -213,8 +238,32 @@ func (c *Container) startConsumer(ctx context.Context) {
 	}()
 }
 
-func pauseOf(d time.Duration) func() <-chan time.Time {
-	return func() <-chan time.Time { return time.After(d) }
+func (c *Container) startPublisher(ctx context.Context) {
+	ctx, c.cancelPublisher = context.WithCancel(context.WithoutCancel(ctx))
+	ticking, stopTicking := context.WithCancel(ctx)
+	c.stopTicking = stopTicking
+	c.publisherDone = make(chan struct{})
+	go func() {
+		defer close(c.publisherDone)
+		c.publisher.Run(ctx, ticking)
+	}()
+}
+
+func newPushGateway(conn *grpc.ClientConn, cfg config.Push, metrics *telemetry.ResilienceMetrics, log *slog.Logger) *push.Gateway {
+	return push.New(pushv1.NewPushServiceClient(conn), cfg.RequestTimeout,
+		retry.New(retry.Policy(cfg.Retry), pushOperation, metrics, log, time.After, rand.Float64),
+		ratelimit.New(cfg.RateLimit.RPS, cfg.RateLimit.Burst, pushOperation, metrics, log, time.Now, time.After),
+		breaker.New(breaker.Config(cfg.Breaker), pushOperation, metrics, log, time.Now))
+}
+
+func retryInOf(policy retry.Policy, random func() float64) func(int) time.Duration {
+	return func(attempts int) time.Duration { return policy.Delay(attempts, random()) }
+}
+
+func pauseOf(
+	policy retry.Policy, random func() float64, after func(time.Duration) <-chan time.Time,
+) func(int) <-chan time.Time {
+	return func(n int) <-chan time.Time { return after(policy.Delay(n, random())) }
 }
 
 func (c *Container) consumerLag(ctx context.Context) (int64, bool) {
@@ -229,6 +278,7 @@ func (c *Container) consumerLag(ctx context.Context) (int64, bool) {
 func (c *Container) Shutdown(ctx context.Context) error {
 	c.stopServers(ctx)
 	c.stopConsumer(ctx)
+	c.stopPublisher(ctx)
 	c.stopScannerAndDrainWorkers(ctx)
 	if err := c.pushConn.Close(); err != nil {
 		c.Log.Warn("push service connection close failed", "error", err)
@@ -287,6 +337,21 @@ func (c *Container) stopConsumer(ctx context.Context) {
 		<-c.consumerDone
 	}
 	c.cancelConsumer()
+}
+
+func (c *Container) stopPublisher(ctx context.Context) {
+	if c.publisherDone == nil {
+		return
+	}
+	c.stopTicking()
+	select {
+	case <-c.publisherDone:
+	case <-ctx.Done():
+		c.Log.Error("shutdown budget exceeded, cancelling outbox batch in flight")
+		c.cancelPublisher()
+		<-c.publisherDone
+	}
+	c.cancelPublisher()
 }
 
 func (c *Container) closeBroker(ctx context.Context) {

@@ -29,6 +29,7 @@ import (
 	"github.com/betharch/TripGo/internal/infra/postgres/transaction"
 	"github.com/betharch/TripGo/internal/infra/telemetry"
 	triprepo "github.com/betharch/TripGo/internal/repository/trip"
+	"github.com/betharch/TripGo/internal/resilience/retry"
 	"github.com/betharch/TripGo/internal/usecase/trip/create"
 )
 
@@ -104,7 +105,8 @@ func startLiveConsumer(t *testing.T) liveConsumer {
 	l.c = &Container{
 		Log: log, broker: broker,
 		consumer: tripcommands.New(broker, createTrip, messagingMetrics,
-			l.tracer, propagation.TraceContext{}, log, time.Now, pauseOf(liveTimeout), l.dlq),
+			l.tracer, propagation.TraceContext{}, log, time.Now,
+			pauseOf(retry.Policy{Initial: liveTimeout, Max: liveTimeout, Multiplier: 1}, middle, time.After), l.dlq),
 	}
 	l.c.startConsumer(t.Context())
 	t.Cleanup(func() {

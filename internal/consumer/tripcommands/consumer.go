@@ -22,7 +22,7 @@ type Consumer struct {
 	prop     propagation.TextMapPropagator
 	log      *slog.Logger
 	now      func() time.Time
-	pause    func() <-chan time.Time
+	pause    func(retry int) <-chan time.Time
 	dlqTopic string
 }
 
@@ -34,7 +34,7 @@ func New(
 	prop propagation.TextMapPropagator,
 	log *slog.Logger,
 	now func() time.Time,
-	pause func() <-chan time.Time,
+	pause func(retry int) <-chan time.Time,
 	dlqTopic string,
 ) *Consumer {
 	return &Consumer{
@@ -117,7 +117,7 @@ func (c *Consumer) process(ctx context.Context, record *kgo.Record) error {
 }
 
 func (c *Consumer) deadLetter(ctx, polling context.Context, record *kgo.Record, cause error) bool {
-	for {
+	for retry := 0; ; retry++ {
 		err := c.broker.Produce(ctx, dlqRecord(c.dlqTopic, record, cause, c.now()))
 		if err == nil {
 			c.metrics.CommandDeadLettered(ctx)
@@ -133,7 +133,7 @@ func (c *Consumer) deadLetter(ctx, polling context.Context, record *kgo.Record, 
 		select {
 		case <-polling.Done():
 			return false
-		case <-c.pause():
+		case <-c.pause(retry):
 		}
 	}
 }
